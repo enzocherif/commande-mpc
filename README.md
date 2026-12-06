@@ -1,5 +1,300 @@
-# Commande prédictive (MPC) — SYSMER 3A
+# Leader and follower joined by a cable: P, PI and MPC (SYSMER 3A project)
 
-- `mpc.py` : commande prédictive en Python
-- `poly_car.m` : modèle du véhicule (MATLAB)
-- `schema_mpc_control` : schéma de la boucle de commande
+Two TurtleBots are joined by a 1.5 m cable. A person drives the leader with a joystick, and the follower must keep
+its distance between 0.5 m (collision) and 1.5 m (the cable pulls). The project, written under ROS 1 with a
+Qualisys motion capture, compared three followers: a proportional controller (P), a proportional-integral one (PI)
+and a model predictive controller (MPC). The report (`CR_PROJET_Robot`, February 2025) found P and PI good, and
+the MPC poor: it went as close as 0.18 m and as far as 1.53 m. The report blamed the leader's unpredictable
+movements and a computer too slow for the MPC.
+
+This repository adds a Python version that runs without ROS:
+
+- a simulation of the two robots;
+- the three controllers as written in the report's appendix;
+- an MPC with its problems fixed;
+- the figures below, recomputed;
+- an interface where you drive the leader yourself.
+
+The main finding is that the MPC's poor results do not come from the computer. They come from how the problem
+was set up. The MPC keeps one command over its whole 2 s horizon and aims at a point that does not move. Written
+this way, it behaves like a slow proportional controller, with a gain of 0.60 s⁻¹. Behind a leader at 0.5 m/s it
+settles 1.63 m away, which is beyond the cable.
+
+![Interface](docs/figures/10_appli.png)
+
+## 1. The robots and the simulation
+
+Both robots are unicycles:
+
+$$\dot x = v\cos\theta,\qquad \dot y = v\sin\theta,\qquad \dot\theta = \omega$$
+
+Each robot is integrated exactly over each 10 ms step, as an arc of circle. The commands are cut to the limits of
+the Kobuki base (0.7 m/s, 180°/s). The follower's controller runs every 0.1 s, as `rospy.Rate(10)` did in the lab.
+It sees the poses the motion capture would give, with the yaw wrapped to [−180°, 180°).
+
+The leader follows a 50 s joystick script, the same for every follower. The script covers the situations the
+report describes:
+
+- straight lines at full stick (0.5 m/s);
+- curves and a slalom;
+- stops;
+- a half-turn on the spot that sends the leader back past the follower (its heading crosses 180° there);
+- a tight turn.
+
+The follower starts 1 m behind the leader.
+
+![Leader script](docs/figures/01_scenario.png)
+
+The lab's leader also had a safety rule (`joy_controller_mpc2.py`): it stops when the distance goes above 1.4 m,
+and drives again below 1.1 m. Here it can be turned on or off.
+
+## 2. The three controllers of the report
+
+Let $d$ be the distance between the robots and $\beta$ the bearing of the leader seen from the follower. Then
+$e = d - d_\text{opt}$ is the distance error and $e_\theta = \mathrm{wrap}(\beta - \theta)$ the bearing error.
+
+| Controller | Law | Values in the code |
+|---|---|---|
+| P (`proportional_control.py`) | $v = K_d\,e$, $\omega = K_\theta\,e_\theta$ | $K_d = K_\theta = 10$, $\lvert v\rvert \le 10$, $d_\text{opt} = 1$ m |
+| PI (`pi_control.py`) | $v = K_p e + K_i\!\int e$, $\omega = K_p e_\theta + K_i\!\int e_\theta$ | $K_p = 4$, $K_i = 1$, integrals within ±1, $\lvert v\rvert \le 1$, $\lvert\omega\rvert \le 2$ |
+| MPC (`mpc_control_law.py`) | see below | $N = 20$, $Q = \mathrm{diag}(50, 50, 10)$, $R = 5\cdot10^{-6} I$, last step × 10 |
+
+The MPC minimises, over a command $u = (v, \omega)$:
+
+$$J(u) = \sum_{k=1}^{N} w_k\,(x_k - x_\text{ref})^\top Q\,(x_k - x_\text{ref}) + \sum_k u_k^\top R\,u_k,
+\qquad w_N = 10$$
+
+The reference is a point $d_\text{opt} = 0.8$ m behind the leader, with the leader's heading:
+
+$$x_\text{ref} = \big(x_L - d_\text{opt}\cos\theta_L,\; y_L - d_\text{opt}\sin\theta_L,\; \theta_L\big)$$
+
+The predicted states $x_k$ come from the unicycle model (Euler, Δt = 0.1 s). The code adds three constraints on
+the predicted distance $d_1$ after one step: $0.5 \le d_1 \le 1.5$ and $d_1 \le 1.4$. It switches them off below
+0.6 m. The command is bounded by `Bounds(lb=[-1, -2], ub=[1, 1])`, then smoothed:
+$u \leftarrow 0.5\,u + 0.5\,u_\text{prev}$.
+
+The lab solved this with `scipy.optimize` through a package of the supervisor (`pympc`). Here the same problem is
+solved in NumPy:
+
+- the constraints become a heavy quadratic penalty;
+- a grid of commands gives the starting point;
+- Levenberg–Marquardt finishes.
+
+One step takes 5 to 15 ms on average on a laptop, and at most about 50 ms, so the 0.1 s loop always has time.
+
+## 3. Why the lab's MPC trails the leader
+
+Three settings, taken together, change what this MPC does:
+
+- `time_steps_per_actuation = 20` with `horizon = 20`: a single command is held for the whole 2 s.
+- `compute_objective()` gives one target, which `set_target()` copies to every step of the horizon. The MPC
+  therefore does not predict the leader: it aims at where the target is now.
+- The constraints apply to the next step only, and against the leader's current position.
+
+Take a leader driving straight ahead and a target $e$ metres in front of the follower. With a held speed $v$, the
+cost on $x$ is $\sum_k w_k (e - v\,t_k)^2$ with $t_k = k\,\Delta t$. Its minimum is
+
+$$v^\ast = \frac{\sum_k w_k t_k}{\sum_k w_k t_k^2}\; e = k\,e,\qquad k = 0.603\ \text{s}^{-1}
+\quad (N = 20,\ \Delta t = 0.1\ \text{s},\ w_N = 10)$$
+
+The MPC is then a proportional controller with a gain of 0.60 s⁻¹, where the P of the lab has 10 s⁻¹. To follow a
+leader at $V$ = 0.5 m/s it needs an error $e = V/k$ = 0.83 m, so it settles at
+
+$$d = d_\text{opt} + V/k = 0.8 + 0.83 = 1.63\ \text{m}$$
+
+The simulation gives 1.629 m.
+
+- **The 0.8 m target was a workaround.** It is the report's own fix (§5.5.4: "the follower was always late").
+  It could not be enough.
+- **The constraint then has no solution.** As soon as the distance goes above 1.4 m, no command brings it back
+  below 1.4 m in one step of 0.1 s: the follower gains at most 0.7 × 0.1 = 0.07 m per step on a leader that drives
+  away. Over the script, 96 steps have no feasible command.
+- **A longer horizon makes it worse.** A longer horizon only makes the single command smaller.
+
+![Lag of the lab's MPC](docs/figures/02_retard_mpc.png)
+
+Two smaller problems add to this:
+
+- The bounds are not symmetric: the code allows ω between −2 and +1 rad/s, while the report gives ±2. The
+  follower can turn right twice as fast as left.
+- The heading error $\theta - \theta_L$ is not wrapped. When the leader's heading crosses ±180°, the target heading
+  jumps by 360° and the follower turns the long way round. This is an assumption: it depends on how `pympc`
+  computes the error, and its source is not in the repository.
+
+## 4. The four followers on the same script
+
+The fixed MPC is described in §6. Without the leader's stop:
+
+| Follower | Target (m) | Mean (m) | Min (m) | Max (m) | Std (m) | Out of [0.5, 1.5] | Follower drives |
+|---|---|---|---|---|---|---|---|
+| P | 1.0 | 1.015 | 0.952 | 1.050 | 0.030 | 0 s | 13.5 m |
+| PI | 1.0 | 0.999 | 0.863 | 1.116 | 0.062 | 0 s | 14.5 m |
+| MPC (lab) | 0.8 | 1.176 | **0.003** | **1.566** | 0.312 | 6.6 s | 16.8 m |
+| MPC (fixed) | 1.0 | 0.992 | 0.888 | 1.068 | **0.023** | 0 s | 14.4 m |
+
+The leader drives 16.9 m.
+
+![Distance over time](docs/figures/03_comparaison.png)
+
+The lab's MPC behaves as the analysis of §3 predicts:
+
+- On straight lines it drifts beyond 1.5 m.
+- When the leader stops or turns back, it drives into it: at 40 s the distance falls to 3 mm.
+- Its path also shows the long-way turn at the half-turn (bottom left of the next figure).
+
+![Paths](docs/figures/04_trajectoires.png)
+
+## 5. Against the lab's measurements
+
+The report ran the MPC with the leader's stop above 1.4 m, then replayed the leader's recorded path for P and PI.
+In the simulation, P and PI never reach 1.4 m, so the stop does not change their run.
+
+| Follower | | Mean (m) | Min (m) | Max (m) | Std (m) |
+|---|---|---|---|---|---|
+| P | lab | 1.065 | 0.922 | 1.122 | 0.052 |
+| | simulation | 1.015 | 0.952 | 1.050 | 0.030 |
+| PI | lab | 1.067 | 0.921 | 1.123 | 0.053 |
+| | simulation | 0.999 | 0.863 | 1.116 | 0.062 |
+| MPC | lab | 1.089 | 0.184 | 1.530 | 0.280 |
+| | simulation | 1.081 | 0.289 | 1.411 | 0.272 |
+
+![Simulation against the report](docs/figures/05_tableau.png)
+
+The leader's recorded path is not available, so the script cannot be the same run. Still, the simulation
+reproduces the lab's MPC closely:
+
+- mean 1.08 m against 1.09 m;
+- standard deviation 0.27 m against 0.28 m;
+- a minimum well under 0.5 m.
+
+The leader had to stop 7 times (7.5 s in all). With P and PI, the lab's distances are a little longer than the
+simulated ones, probably because the real leader was not driven exactly at 0.5 m/s.
+
+## 6. Fixing the MPC, one change at a time
+
+The fixed MPC minimises
+
+$$J = \sum_{k=1}^{N} w_k\Big[q\,\lVert p_k - p_{\text{ref},k}\rVert^2 + q\,\mathrm{wrap}(\theta_k - \theta_{L,k})^2
++ w_d\,(d_k - d_\text{opt})^2\Big] + r\sum_k \lVert u_k\rVert^2 + r_\Delta \sum_k \lVert \Delta u_k \rVert^2
++ \rho \sum_k \big[\max(0,\ 0.6 - d_k)^2 + \max(0,\ d_k - 1.3)^2\big]$$
+
+Each term is a change from the lab's version:
+
+- **Predicted leader.** The leader is moved forward at its own speed, estimated from its last two poses. The
+  target $p_{\text{ref},k}$ and the distance $d_k$ use that prediction.
+- **Limits over the whole horizon.** The distance limits apply at every step of the horizon, with a 0.1 m margin.
+- **Four commands.** The horizon carries 4 commands (one every 0.5 s), with no output filter.
+- **Bug fixes.** The heading error is wrapped and the bounds are symmetric (±0.7 m/s, ±180°/s).
+- **Distance term.** A term on the distance error is added, the target goes back to 1 m, and the weight on the
+  point behind the leader is small: $q = 0.3$, $w_d = 50$, $r = 1$, $r_\Delta = 2$.
+
+![Ablation](docs/figures/06_ablation.png)
+
+| Step | Out of limits | RMS error |
+|---|---|---|
+| lab | 6.6 s | 0.488 m |
+| + wrapped heading, symmetric bounds | 6.1 s | 0.480 m |
+| + predicted leader | 15.3 s (too close) | 0.270 m |
+| + limits on the whole horizon | 0 | 0.129 m |
+| + 4 commands, no output filter | 0.4 s | 0.108 m |
+| + distance term, target 1 m | 0 | 0.025 m |
+
+The step that matters is the prediction of the leader: it removes the lag of §3. On its own it overshoots and comes
+too close, because the limits still apply to the next step only. The limits over the horizon fix that. The fixed
+MPC ends with the smallest spread of the four followers (0.023 m), and drives about as far as P and PI.
+
+## 7. Was the computer to blame?
+
+The report explains the MPC's failures by the computer's slowness, and quotes a jump from 1.34 m to 1.54 m in one
+iteration. Two checks:
+
+- **That jump needs a slow loop.** Both robots driving apart at full speed change the distance by at most
+  0.5 + 0.7 = 1.2 m/s, that is 0.12 m per 0.1 s period. A 0.2 m jump needs at least 0.17 s between two samples,
+  so the jump does show a loop running late. With the loop on time, no simulated follower jumps more than 0.10 m
+  in one period.
+- **A slow loop is not what makes the MPC fail.** A slow loop makes the lab's MPC worse, but it is outside the
+  limits for 6.6 s even at the nominal 0.1 s. P, PI and the fixed MPC stay inside the limits with a 0.5 s loop
+  period. Delay hurts the P first: it leaves the limits for 0.2 s with 0.4 s of delay and for 13.7 s with 0.5 s.
+  The PI leaves them for 0.3 s at 0.5 s of delay, and the fixed MPC not at all.
+
+![Loop period and delay](docs/figures/07_lenteur.png)
+
+So the computer adds to the problem, but the setup of §3 is what drives the lab's MPC outside the limits.
+
+## 8. Staying behind the leader costs travel
+
+The lab's MPC aims at a point behind the leader. When the leader turns back, that point swings around it, and the
+follower must drive around to reach it. The weight $q$ on that point sets the compromise:
+
+- **$q$ large**: the follower stays behind the leader but drives up to 19 m.
+- **$q$ small**: it keeps its distance more tightly, and drives as far as the P (14 m).
+
+![Weight on the point behind](docs/figures/08_poids.png)
+
+## 9. Observer of `poly_car.m`
+
+`poly_car.m` is a separate exercise: an observer for a third-order discrete model with output $y = x_1$:
+
+$$A_d = \begin{pmatrix}0.5 & 1 & 0\\ -1 & 0 & 1\\ 0.25 & 0 & 0\end{pmatrix},\quad
+B_d = \begin{pmatrix}0.58\\ -1.06\\ 0.45\end{pmatrix},\quad C = (1\ 0\ 0)$$
+
+- **The model.** Its characteristic polynomial is $z^3 - 0.5z^2 + z - 0.25$, with eigenvalues
+  $0.117 \pm 0.961j$ and $0.267$. It is stable, but lightly damped ($|z|$ = 0.968), and observable (rank 3).
+- **The gain.** `acker(Ad', C', [0.1 0.1 0.1])'` places the three poles of $A_d - KC$ at 0.1, which gives
+  $K = (0.2,\ -0.97,\ 0.249)^\top$. As $A_d$ is in observable canonical form, $K$ is the difference between the
+  desired and the actual coefficients: (−0.3 + 0.5, 0.03 − 1, −0.001 + 0.25).
+- **The result.** The estimation error is under 1 % after 5 steps. A copy of the model without correction would
+  still oscillate after 30 steps.
+
+![Observer](docs/figures/09_observateur.png)
+
+## 10. The repository against the report
+
+- **`mpc.py`.** It calls `MPCController`, `set_target(target)`, `add_constraint("distance", ...)` and
+  `compute_optimal_control()`. The controller in the report's appendix (`mpc_control_law.py`) uses `MPC` and
+  `Model` from the same package, with a different interface. `mpc.py` looks like an early draft. The Python
+  version follows the appendix.
+- **`schema_mpc_control`.** It describes a sampling MPC: candidate actions $(v, \omega)$, each simulated over $N$
+  steps. With a single command held over the horizon, the appendix's MPC does choose one constant $(v, \omega)$,
+  so the diagram matches it. The Python version starts from such a grid too.
+- **Bounds on ω.** The report gives −2 ≤ ω ≤ 2; the code has `Bounds(lb=[-1, -2], ub=[1, 1])`.
+- **Solver.** The report speaks of quadratic solvers. The problem is not quadratic (the unicycle model is
+  nonlinear) and is solved by `scipy.optimize` with constraints.
+- **Table 8.** It swaps the P and PI rows relative to Table 7 and the text. Section 5 uses the text: P 1.065 m,
+  PI 1.067 m.
+
+## 11. Limits
+
+- The cable is not modelled: neither its tension nor its drag. The report did not model it either, nor attach it
+  in the experiments.
+- **Ideal measurements and robots.** The poses are exact, with no motion-capture noise, and the robots have no
+  acceleration limit.
+- **Scripted leader.** The leader follows a script, not a person. A person reacts to the follower, and the
+  report's leader did not move exactly like this.
+- **Assumed MPC details.** The cost of `pympc` is reconstructed from the parameters in the appendix: the exact
+  weights per step and the handling of the heading are assumptions. The analysis of §3 does not depend on them:
+  it only needs one held command and a fixed target.
+
+## 12. Repository
+
+```
+python/
+  suivi.py             robots, P, PI and MPC followers, simulation, statistics
+  observateur.py       observer of poly_car.m (Ackermann's formula)
+  app_suivi.py         interface: run the script or drive the leader with the keyboard
+  figures_rapport.py   figures of this README
+  test_suivi.py        13 checks
+mpc.py                 MPC draft of the project (ROS 1)
+poly_car.m             observer exercise (MATLAB)
+schema_mpc_control     diagram of the MPC loop (Graphviz)
+docs/figures/          figures of this README
+```
+
+```powershell
+cd python
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\python app_suivi.py
+```
+
+Details on the Python files in [python/README.md](python/README.md).

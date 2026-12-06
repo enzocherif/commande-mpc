@@ -12,3 +12,6 @@ __pycache__/
 desktop.ini
 Thumbs.db
 __MACOSX/
+# Python
+.venv/
+python/resultats/

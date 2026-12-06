@@ -1,0 +1,96 @@
+# Python version of the leader-follower project
+
+A simulation of the two TurtleBots and of the P, PI and MPC followers of the project, without ROS. The equations,
+settings and results are explained in the [main README](../README.md).
+
+## Install
+
+Python 3.10 or later.
+
+```powershell
+cd python
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+```
+
+## Files
+
+| File | Content |
+|---|---|
+| `suivi.py` | Unicycle robots, leader script, P, PI and MPC followers, step-by-step simulation, statistics |
+| `observateur.py` | Observer of `poly_car.m`: observability, Ackermann's formula, estimation error |
+| `app_suivi.py` | Interface: run the script or drive the leader with the keyboard, and watch the follower |
+| `figures_rapport.py` | Regenerates the figures of the main README in `../docs/figures/` |
+| `test_suivi.py` | Checks the controllers against the lab's code and the results of the README |
+| `requirements.txt` | Python packages |
+
+## Interface
+
+```powershell
+.\.venv\Scripts\python app_suivi.py
+```
+
+- **Follower**: P, PI, the lab's MPC or the fixed MPC.
+- **Leader**:
+  - **Script** plays the 50 s run of the README, the same for every follower.
+  - **Keyboard** lets you drive the leader with the arrow keys (or ZQSD / WASD), at up to 0.5 m/s and 90°/s,
+    like the lab's joystick. In this mode, changing the follower keeps the robots where they are.
+- **Leader stops above 1.4 m** turns on the safety rule of `joy_controller_mpc2.py`.
+- **Computer**: the loop period (0.1 s in the lab) and a delay of the command, to see what a slow computer does.
+- **Settings**: the target distance, and the MPC horizon N.
+- **View**:
+  - The floor seen from above. The cable is green within the limits, amber near them (below 0.6 m or above
+    1.4 m), red outside (below 0.5 m or above 1.5 m).
+  - For the MPC: the predicted path (dotted), its targets (×) and the predicted leader.
+  - Top right: the statistics since t = 2 s.
+- Bottom bar: **Pause** (or Space), the speed (×½ to ×4), and **Save figure**, which writes a PNG into
+  `python/resultats/`.
+
+## Using the model
+
+```python
+import suivi as S
+
+r = S.simuler(S.CorrecteurMPC(S.MPC_TP), arret_leader=True)    # the lab's MPC, leader stops above 1.4 m
+print(S.bilan(r))                                              # mean 1.08 m, min 0.29 m, max 1.41 m, ...
+
+r = S.simuler(S.CorrecteurPI(), periode=0.3, retard=0.2)       # slow loop, delayed command
+g = S.replace(S.MPC_CORRIGE, horizon=30, d_opt=0.9)            # another MPC setting
+r = S.simuler(S.CorrecteurMPC(g), scenario=((20, 0.5, 0.0),))  # leader in a straight line
+```
+
+| Name | Content |
+|---|---|
+| `CorrecteurP`, `CorrecteurPI` | The lab's P and PI, gains as fields (`kp_d`, `ki_d`, `d_opt`, …) |
+| `CorrecteurMPC(reglages)` | MPC; `MPC_TP` is the lab's version, `MPC_CORRIGE` the fixed one |
+| `ReglagesMPC` | Horizon, commands per horizon, weights, bounds, output filter, and each fix as a switch |
+| `simuler(...)` | Runs a scenario; returns `t`, `leader`, `suiveur`, `d`, the commands and the MPC solve times |
+| `Simulation` | The same, one 10 ms step at a time (used by the interface) |
+| `bilan(r)` | Mean, min, max and standard deviation of the distance, RMS error, time outside the limits |
+| `SCENARIO` | The leader script: `(duration s, v m/s, ω rad/s)` |
+
+## Checks
+
+```powershell
+.\.venv\Scripts\python test_suivi.py       # or: pytest test_suivi.py
+```
+
+Thirteen checks in about 20 s:
+
+- the unicycle step against a fine integration, and the angle wrapping;
+- the P and PI against the lab's code;
+- the equivalent gain of the lab's MPC (0.603 s⁻¹, 1.63 m behind a 0.5 m/s leader) and its bounds on ω;
+- its statistics against the report's;
+- P, PI and the fixed MPC within the cable limits, and the lab's MPC outside them;
+- the leader's stop and its hysteresis;
+- the largest change of distance in one period;
+- the MPC solve time;
+- the observer of `poly_car.m`.
+
+## Figures
+
+```powershell
+.\.venv\Scripts\python figures_rapport.py                  # all figures (about 4 min)
+.\.venv\Scripts\python figures_rapport.py comparaison      # only some of them
+.\.venv\Scripts\python figures_rapport.py capture_appli    # screenshot of the interface (needs a display)
+```
