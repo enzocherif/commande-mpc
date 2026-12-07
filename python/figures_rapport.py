@@ -1,6 +1,6 @@
 """Figures of the main README, written to ../docs/figures/.
 
-    python figures_rapport.py                 # all of them (about 9 min)
+    python figures_rapport.py                 # all of them (about 10 min)
     python figures_rapport.py comparaison     # only some
     python figures_rapport.py capture_appli   # screenshot of the interface (needs a display)
 """
@@ -413,8 +413,82 @@ def realisme():
     _sauver(fig, "13_realisme.png")
 
 
+# ---------------------------------------------------------------- observer of the leader's speed
+
+def leader_mesure(accel=S.ACCEL_LISSEUR, bruit=S.BRUIT_LIDAR, graine=0):
+    """The leader alone on its script: times, measured poses every DT, and its true (v, omega) at those times."""
+    rng = np.random.default_rng(graine)
+    L, vL = np.zeros(3), np.zeros(2)
+    T, P, V = [], [], []
+    k = int(round(S.DT / S.PAS))
+    for i in range(int(round(S.duree_scenario() / S.PAS))):
+        if i % k == 0:
+            T.append(i * S.PAS)
+            P.append(S.mesure(L, bruit, rng))
+            V.append(vL.copy())
+        vL = S.rampe(vL, np.array(S.joystick(i * S.PAS)), accel, S.PAS)
+        L = S.avancer(L, *vL, S.PAS)
+    return np.array(T), np.array(P), np.array(V)
+
+
+def estimer(est, T, P):
+    return np.array([est.mettre_a_jour(t, p) for t, p in zip(T, P)])
+
+
+def erreur_estimateur(fabrique, bruit, graines=GRAINES):
+    """RMS error of (v, omega) after t = 2 s, mean over the noise draws."""
+    err = []
+    for g in graines:
+        T, P, V = leader_mesure(bruit=bruit, graine=g)
+        m = T >= 2.0
+        err.append(np.sqrt(((estimer(fabrique(), T, P)[m] - V[m]) ** 2).mean(0)))
+    return np.mean(err, 0)
+
+
+POLES_OBS = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+ESTIMATEURS = {"2 poses": (lambda: S.EstimateurPoses(2), "#8E44AD"),
+               "4 poses": (lambda: S.EstimateurPoses(4), "#D68910"),
+               "Kalman": (lambda: O.EstimateurLeader("kalman", sigma_mes=S.BRUIT_LIDAR), "#C0392B")}
+
+
+def observateur_leader():
+    fig = plt.figure(figsize=(13, 8))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.05], hspace=0.38)
+    axs = [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])]
+    for bruit, ls, lab in (((0.0, 0.0), "--", "no noise"), (S.BRUIT_LIDAR, "-", "noise 2 cm, 0.02 rad")):
+        e = np.array([erreur_estimateur(lambda p=p: O.EstimateurLeader("place", pole=p), bruit) for p in POLES_OBS])
+        for i, ax in enumerate(axs):
+            ax.plot(POLES_OBS, e[:, i], "o" + ls, color=COUL["P"], label=f"poles placed, {lab}")
+        for nom, (fab, c) in ESTIMATEURS.items():
+            ee = erreur_estimateur(fab, bruit)
+            for i, ax in enumerate(axs):
+                ax.axhline(ee[i], color=c, ls=ls, lw=1.2, label=f"{nom}, {lab}")
+    axs[0].set_ylabel("RMS error of v (m/s)")
+    axs[1].set_ylabel("RMS error of ω (rad/s)")
+    for ax in axs:
+        ax.set_xlabel("pole of each coordinate's observer (both poles)")
+        ax.set_ylim(bottom=0)
+    axs[0].set_title("Leader's speed")
+    axs[1].set_title("Leader's turn rate")
+    axs[1].legend(fontsize=7, ncol=2, loc="upper left")
+    b = fig.add_subplot(gs[1, :])
+    T, P, V = leader_mesure(graine=0)
+    m = (T >= 14) & (T <= 30)
+    b.plot(T[m], V[m, 0], color="#333", lw=2.2, label="true speed")
+    for nom, fab, c in (("2 poses", ESTIMATEURS["2 poses"][0], "#8E44AD"),
+                        ("poles at 0.6", lambda: O.EstimateurLeader("place", pole=0.6), COUL["P"]),
+                        ("Kalman", ESTIMATEURS["Kalman"][0], "#C0392B")):
+        b.plot(T[m], estimer(fab(), T, P)[m, 0], color=c, lw=1.1, label=nom)
+    b.set_xlabel("time (s)")
+    b.set_ylabel("v (m/s)")
+    b.set_title("Leader's speed estimated from noisy poses (acceleration 0.3 m/s², noise 2 cm and 0.02 rad)",
+                loc="left", fontsize=10)
+    b.legend(ncol=4, fontsize=8, loc="lower right")
+    _sauver(fig, "14_observateur_leader.png")
+
+
 TOUTES = (scenario, retard_mpc, comparaison, trajectoires, tableau, ablation, lenteur, poids, observateur,
-          acceleration, bruit, realisme)
+          acceleration, bruit, realisme, observateur_leader)
 
 if __name__ == "__main__":
     demandees = sys.argv[1:]

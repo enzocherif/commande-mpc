@@ -21,6 +21,8 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from observateur import EstimateurLeader
+
 DT = 0.1                      # control period of the lab: rospy.Rate(10)
 PAS = 0.01                    # integration step of the simulated robots
 V_MAX, W_MAX = 0.7, math.pi   # Kobuki base: 0.7 m/s, 180 deg/s
@@ -182,6 +184,8 @@ class ReglagesMPC:
     # realism (section 11 of the README)
     accel: tuple | None = None           # acceleration limits known to the model; None: velocities change at once
     fenetre_vitesse: int = 2             # leader poses used to estimate its speed (2: finite difference)
+    estimateur: str = "poses"            # leader's speed: "poses" (fit of the last poses), "place", "kalman"
+    pole_observateur: float = 0.6        # "place": both poles of each coordinate's observer
     nom: str = "MPC (lab)"
 
 
@@ -213,8 +217,8 @@ class CorrecteurMPC:
         self.u_prec = np.zeros(2)                 # last published command (filter, command changes)
         self.U = np.zeros((g.blocs, 2))           # last solution, warm start
         self.t_prec = None
-        self.poses = deque(maxlen=max(2, g.fenetre_vitesse))   # (t, leader pose) for its speed
         self.twist_leader = np.zeros(2)
+        self.estimateur = estimateur_leader(g)    # leader's speed, used when the leader is predicted
         self.vit = np.zeros(2)                    # follower's velocity as the model believes it (accel limits)
         self.n_echecs = 0                         # steps where no command meets the distance limits
         self.info = {}
@@ -304,11 +308,7 @@ class CorrecteurMPC:
         # runs ahead of the real one, which is about the velocity the robot will have when the new command lands
         if self.t_prec is not None and g.accel is not None:
             self.vit = rampe(self.vit, self.u_prec, g.accel, max(t - self.t_prec, 0.0))
-        if self.poses and t > self.poses[-1][0]:
-            self.poses.append((t, leader.copy()))
-            self.twist_leader = 0.5 * self.twist_leader + 0.5 * vitesse_leader(self.poses)
-        elif not self.poses:
-            self.poses.append((t, leader.copy()))
+        self.twist_leader = self.estimateur.mettre_a_jour(t, leader)
         self.t_prec = t
 
         L = self._leader_futur(leader)
@@ -336,7 +336,8 @@ class CorrecteurMPC:
         u = g.filtre * U[0] + (1 - g.filtre) * self.u_prec
         self.u_prec = u
         self.info = {"prediction": self._derouler(x0, U[None])[0], "cible": cible, "leader": L,
-                     "echec": viol > 1e-3, "temps": time.perf_counter() - t0}
+                     "echec": viol > 1e-3, "temps": time.perf_counter() - t0,
+                     "twist_leader": self.twist_leader.copy()}
         return float(u[0]), float(u[1])
 
     def _levenberg(self, U, x0, L, cible, contraintes, iterations=12):
@@ -382,6 +383,34 @@ def vitesse_leader(poses):
     pente = tc @ (np.column_stack([P[:, :2], th]) - [P[:, 0].mean(), P[:, 1].mean(), th.mean()]) / (tc @ tc)
     cap = th.mean()
     return np.array([pente[0] * math.cos(cap) + pente[1] * math.sin(cap), pente[2]])
+
+
+class EstimateurPoses:
+    """Leader's speed fitted on its last n poses (vitesse_leader), then smoothed half and half with the previous
+    estimate. n = 2 is the finite difference of the lab's code. Same interface as observateur.EstimateurLeader."""
+
+    def __init__(self, n=2):
+        self.n = max(2, n)
+        self.reinitialiser()
+
+    def reinitialiser(self):
+        self.poses = deque(maxlen=self.n)
+        self.twist = np.zeros(2)
+
+    def mettre_a_jour(self, t, pose):
+        if self.poses and t <= self.poses[-1][0]:
+            return self.twist
+        self.poses.append((t, np.array(pose, float)))
+        if len(self.poses) >= 2:
+            self.twist = 0.5 * self.twist + 0.5 * vitesse_leader(self.poses)
+        return self.twist
+
+
+def estimateur_leader(g):
+    """The leader's speed estimator that the MPC settings g ask for."""
+    if g.estimateur == "poses":
+        return EstimateurPoses(g.fenetre_vitesse)
+    return EstimateurLeader(g.estimateur, pole=g.pole_observateur, sigma_mes=BRUIT_LIDAR)
 
 
 # ---------------------------------------------------------------- simulation

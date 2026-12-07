@@ -55,6 +55,8 @@ CORRECTEURS = {
                  "estimates the leader's speed over 4 poses",
                  lambda: S.CorrecteurMPC(S.MPC_REALISTE)),
 }
+# how the fixed and realistic MPCs estimate the leader's speed: (estimateur, fenetre_vitesse)
+ESTIMATIONS = {"2 poses": ("poses", 2), "4 poses": ("poses", 4), "Observer": ("place", 2), "Kalman": ("kalman", 2)}
 VITESSES = {"×½": 0.5, "×1": 1.0, "×2": 2.0, "×4": 4.0}
 DEMI_VUE = 2.6            # half width of the floor shown (m)
 FENETRE = 30.0            # seconds shown in the plots when driving with the keyboard
@@ -181,6 +183,14 @@ class Appli(ctk.CTk):
         self._titre(p, "Settings")
         self.cible = self._curseur(p, "target distance", 0.6, 1.3, 0.05, 0.8, "{:.2f} m")
         self.horizon = self._curseur(p, "MPC horizon N", 4, 40, 4, 20, "{:.0f}")
+        ctk.CTkLabel(p, text="Leader's speed, for the fixed and realistic MPC", font=(F, 13), text_color=DISCRET,
+                     anchor="w").pack(fill="x", padx=12, pady=(6, 0))
+        self.estimation = ctk.CTkSegmentedButton(p, values=list(ESTIMATIONS), font=(F, 13),
+                                                 command=lambda _: self._reglage_change(), selected_color=CADRE,
+                                                 selected_hover_color=SURVOL, unselected_color=SOL)
+        self.estimation.pack(fill="x", padx=10, pady=4)
+        self._note(p, "Fitted on the last 2 or 4 poses, or an observer per coordinate: poles placed at 0.6, "
+                      "or a Kalman filter tuned for 2 cm of noise.")
         ctk.CTkButton(p, text="Restart", command=self.lancer, font=(F, 14), fg_color="#2E7D5B",
                       hover_color="#3A9A70", height=38).pack(fill="x", padx=10, pady=(12, 6))
         self._defaut_cible()
@@ -281,6 +291,7 @@ class Appli(ctk.CTk):
         self.desc.configure(text=CORRECTEURS[nom][0])
         self.cible.var.set(0.8 if nom == "MPC lab" else 1.0)
         self.horizon.var.set(20)
+        self.estimation.set("4 poses" if nom == "MPC real" else "2 poses")
         for c in (self.cible, self.horizon):
             c.winfo_children()[1].configure(text=("{:.2f} m" if c is self.cible else "{:.0f}").format(c.var.get()))
 
@@ -294,6 +305,9 @@ class Appli(ctk.CTk):
             g = replace(g, d_opt=d, horizon=n, blocs=min(g.blocs, n))
             if nom == "MPC real":                                    # its model has the robots' limit
                 g = replace(g, accel=self._accel())
+            if g.predire_leader:
+                est, n_poses = ESTIMATIONS[self.estimation.get()]
+                g = replace(g, estimateur=est, fenetre_vitesse=n_poses)
             c = S.CorrecteurMPC(g)
         else:
             c.d_opt = d
@@ -461,8 +475,13 @@ class Appli(ctk.CTk):
         self.courbe_w.set_data(t[:len(u)], u[:, 1])
 
         etat = "   leader stopped" if sim.stop else ""
-        self.txt_g.set_text(f"t = {sim.t:5.1f} s{etat}\ndistance {d:.2f} m\n"
-                            f"follower  v {sim.uF[0]:+.2f} m/s  ω {sim.uF[1]:+.2f} rad/s")
+        texte = (f"t = {sim.t:5.1f} s{etat}\ndistance {d:.2f} m\n"
+                 f"follower  v {sim.uF[0]:+.2f} m/s  ω {sim.uF[1]:+.2f} rad/s")
+        tw = sim.info.get("twist_leader")
+        if tw is not None and self.choix.get() in ("MPC fixed", "MPC real"):
+            texte += (f"\nleader    v {sim.vL[0]:+.2f} m/s  ω {sim.vL[1]:+.2f} rad/s"
+                      f"\nestimated v {tw[0]:+.2f} m/s  ω {tw[1]:+.2f} rad/s")
+        self.txt_g.set_text(texte)
         self._maj_stats()
         st = self.stats
         if st["n"]:

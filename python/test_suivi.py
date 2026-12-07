@@ -152,6 +152,40 @@ def test_rampe_d_acceleration():
     assert np.abs(S.rampe_douce(0.0, vs, 0.3, S.DT) - S.rampe(0.0, vs, 0.3, S.DT)).max() < 0.008
 
 
+def test_observateur_du_leader_poles():
+    """The leader's observer: placed poles are where asked; the Kalman gain is stable, and slower (poles nearer
+    to 1) when the measurement is noisier."""
+    for dt in (0.1, 0.3):
+        for p in (0.2, 0.6):
+            L = O.gain_place(dt, (p, p))
+            assert np.allclose(O.poles_du_gain(L, dt), [p, p], atol=1e-6)
+    lent = np.abs(O.poles_du_gain(O.gain_kalman(S.DT, 0.5, 0.05), S.DT)).max()
+    vif = np.abs(O.poles_du_gain(O.gain_kalman(S.DT, 0.5, 0.005), S.DT)).max()
+    assert vif < lent < 1
+
+
+def test_observateur_du_leader_exact():
+    """Without noise the observers converge to the true speed: straight line (heading near 180 deg) and
+    rotation on the spot through 180 deg."""
+    for v, w, th0 in ((0.4, 0.0, 3.1), (0.0, 1.0, 2.0)):
+        for est in (O.EstimateurLeader("place", pole=0.6), O.EstimateurLeader("kalman"), S.EstimateurPoses(4)):
+            e = np.array([0.5, -0.3, th0])
+            for k in range(60):
+                twist = est.mettre_a_jour(k * S.DT, S.mesure(e))
+                e = S.avancer(e, v, w, S.DT)
+            assert np.allclose(twist, [v, w], atol=1e-6), (type(est).__name__, twist)
+
+
+def test_kalman_dans_le_mpc():
+    """With 2 cm of noise, the fixed MPC with the Kalman estimate is as precise as with the finite difference
+    and its speed command is much smoother (README section 12)."""
+    r2 = S.bilan(S.simuler(S.CorrecteurMPC(S.MPC_CORRIGE), bruit=S.BRUIT_LIDAR, graine=0))
+    rk = S.bilan(S.simuler(S.CorrecteurMPC(replace(S.MPC_CORRIGE, estimateur="kalman")), bruit=S.BRUIT_LIDAR,
+                           graine=0))
+    assert rk["ecart_type"] < r2["ecart_type"] + 0.003
+    assert rk["agitation_v"] < 0.7 * r2["agitation_v"]
+
+
 def test_changement_de_suiveur():
     """Keyboard mode: a new MPC starts from the speed the follower already has, not from rest."""
     sim = S.Simulation(S.CorrecteurP(), clavier=True, accel=S.ACCEL_LISSEUR)

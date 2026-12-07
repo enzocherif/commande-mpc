@@ -13,6 +13,7 @@ This repository adds a Python version that runs without ROS:
 - the three controllers as written in the report's appendix;
 - an MPC with its problems fixed;
 - a test of the followers on less ideal robots: limited acceleration and noisy sensors;
+- an observer and a Kalman filter for the leader's speed, built like the observer of `poly_car.m`;
 - the figures below, recomputed;
 - an interface where you drive the leader yourself.
 
@@ -249,6 +250,8 @@ B_d = \begin{pmatrix}0.58\\ -1.06\\ 0.45\end{pmatrix},\quad C = (1\ 0\ 0)$$
 
 ![Observer](docs/figures/09_observateur.png)
 
+§12 uses the same method on the project itself, to estimate the leader's speed.
+
 ## 10. The repository against the report
 
 - **`mpc.py`.** It calls `MPCController`, `set_target(target)`, `add_constraint("distance", ...)` and
@@ -337,7 +340,68 @@ lands, so it partly makes up for the delay. With 0.3 m/s², no noise and 0.4 s o
 outside the limits for 0.7 s with the believed velocity and 2.8 s with the measured one. Neither version models
 the delay itself: with 0.2 s of delay it stays inside the limits, but 20 of its steps cannot meet them.
 
-## 12. Limits
+## 12. An observer for the leader's speed
+
+The fixed MPC predicts the leader, so it needs the leader's speed $(v, \omega)$, which nobody measures. So far it
+came from the last poses: the difference of the last two (the lab's code), or a least-squares fit over four
+(§11). Both are then smoothed half and half with the previous estimate. This section replaces them with an
+observer built like the one of `poly_car.m` (§9).
+
+**The model.** Each coordinate of the leader, $x$, $y$ and its heading, is assumed to move at constant speed
+between two samples. Only the position is measured:
+
+$$s_{k+1} = A\,s_k,\qquad A = \begin{pmatrix}1 & \Delta t\\ 0 & 1\end{pmatrix},\qquad
+s = \begin{pmatrix}\text{position}\\ \text{speed}\end{pmatrix},\qquad y_k = C\,s_k,\quad C = (1\ \ 0)$$
+
+**The observer.** It predicts, then corrects with the new measurement:
+
+$$s^-_k = A\,\hat s_{k-1},\qquad \hat s_k = s^-_k + L\,(y_k - C\,s^-_k)$$
+
+The estimation error then follows $e_k = (A - LCA)\,e_{k-1}$. Its two poles are placed with the same `acker` as
+`poly_car.m`, applied to the pair $(A, CA)$. For the heading, the correction $y_k - Cs^-_k$ is wrapped to
+±180°, so a heading that crosses 180° does no harm. The leader's speed is then
+$v = \dot x\cos\theta + \dot y\sin\theta$ and $\omega = \dot\theta$.
+
+**The choice of the poles** is a compromise:
+- **Poles near 0** correct hard and follow the leader at once, but pass the noise through. At 0 the observer is a
+  finite difference.
+- **Poles near 1** filter the noise but lag behind every change of speed.
+
+**The Kalman filter** has the same form. It computes $L$ from the noise levels instead of from chosen poles: the
+measurement noise (2 cm, 0.02 rad) and how fast the leader can change its speed (white accelerations of
+0.5 m/s² on $x$ and $y$, 1.5 rad/s² on the heading). Its gain puts the poles at $0.66 \pm 0.25j$ for $x$ and $y$,
+and at $0.44 \pm 0.32j$ for the heading.
+
+![Leader's speed observer](docs/figures/14_observateur_leader.png)
+
+**On the leader alone** (top of the figure: the leader on its script, its poses measured every 0.1 s, mean over
+5 noise draws):
+- **Without noise,** the faster the poles, the better.
+- **With noise,** the error has a minimum: near 0.6 for $v$, but near 0.4 for $\omega$. A single pole for all
+  three coordinates cannot be best for both.
+- **Kalman** picks a different speed for each coordinate, so it has the smallest error with noise on both:
+  0.051 m/s and 0.110 rad/s, against 0.116 m/s and 0.132 rad/s for the difference of two poses. Tuned for 2 cm of
+  noise, it is slower than needed when there is none.
+
+**In the loop** (fixed MPC; the last column is the realistic MPC of §11, limited acceleration and noise; mean over
+5 noise draws):
+
+| Leader's speed from | Error on $v$, $\omega$ (noise) | Std, ideal robots | Std, noise | Roughness of $v$, noise | Std, both (realistic MPC) |
+|---|---|---|---|---|---|
+| last 2 poses | 0.116 m/s, 0.132 rad/s | **0.023 m** | **0.029 m** | 2.17 m/s² | 0.100 m |
+| last 4 poses | 0.059 m/s, 0.123 rad/s | 0.027 m | 0.031 m | **1.14 m/s²** | 0.094 m |
+| observer, poles at 0.6 | 0.054 m/s, 0.151 rad/s | 0.031 m | 0.035 m | 1.18 m/s² | 0.100 m |
+| Kalman | **0.051 m/s, 0.110 rad/s** | 0.025 m | **0.029 m** | 1.18 m/s² | **0.090 m** |
+
+- **Kalman is the only estimate that gets both advantages.** It is as precise as the two-pose difference (std
+  0.029 m with noise) and nearly as smooth as the four-pose fit (1.18 m/s² against 2.17 m/s²).
+- **The gains in distance are small.** The MPC weighs the leader's speed lightly: it mostly re-plans every 0.1 s
+  from the measured poses. A better estimate shows mainly in a smoother command.
+- **The realistic MPC keeps its four-pose fit.** With Kalman it would gain 4 mm of spread, which does not justify
+  changing the figures of §11. The interface offers all four estimates, and shows the leader's true speed next to
+  the estimated one.
+
+## 13. Limits
 
 - The cable is not modelled: neither its tension nor its drag. The report did not model it either, nor attach it
   in the experiments.
@@ -350,15 +414,15 @@ the delay itself: with 0.2 s of delay it stays inside the limits, but 20 of its 
   weights per step and the handling of the heading are assumptions. The analysis of §3 does not depend on them:
   it only needs one held command and a fixed target.
 
-## 13. Repository
+## 14. Repository
 
 ```
 python/
   suivi.py             robots, P, PI and MPC followers, simulation, statistics
-  observateur.py       observer of poly_car.m (Ackermann's formula)
+  observateur.py       observer of poly_car.m (Ackermann's formula), observer and Kalman filter of the leader
   app_suivi.py         interface: run the script or drive the leader with the keyboard
   figures_rapport.py   figures of this README
-  test_suivi.py        19 checks
+  test_suivi.py        22 checks
 mpc.py                 MPC draft of the project (ROS 1)
 poly_car.m             observer exercise (MATLAB)
 schema_mpc_control     diagram of the MPC loop (Graphviz)

@@ -18,7 +18,7 @@ python -m venv .venv
 | File | Content |
 |---|---|
 | `suivi.py` | Unicycle robots, leader script, P, PI and MPC followers, step-by-step simulation, statistics |
-| `observateur.py` | Observer of `poly_car.m`: observability, Ackermann's formula, estimation error |
+| `observateur.py` | Observer of `poly_car.m` (observability, Ackermann's formula, estimation error), and the leader's speed observer and Kalman filter built the same way |
 | `app_suivi.py` | Interface: run the script or drive the leader with the keyboard, and watch the follower |
 | `figures_rapport.py` | Regenerates the figures of the main README in `../docs/figures/` |
 | `test_suivi.py` | Checks the controllers against the lab's code and the results of the README |
@@ -40,7 +40,9 @@ python -m venv .venv
 - **Robots**: limit the acceleration of both robots (m/s², and 3 times that in rad/s²), and add noise to the
   measured poses (cm on x and y, the same number ×0.01 rad on the yaw).
 - **Computer**: the loop period (0.1 s in the lab) and a delay of the command, to see what a slow computer does.
-- **Settings**: the target distance, and the MPC horizon N.
+- **Settings**: the target distance, the MPC horizon N, and how the fixed and realistic MPCs estimate the
+  leader's speed (last 2 or 4 poses, observer with poles at 0.6, or Kalman). With these two MPCs, the view shows
+  the leader's true speed next to the estimated one.
 - **View**:
   - The floor seen from above. The cable is green within the limits, amber near them (below 0.6 m or above
     1.4 m), red outside (below 0.5 m or above 1.5 m).
@@ -63,13 +65,22 @@ r = S.simuler(S.CorrecteurMPC(g), scenario=((20, 0.5, 0.0),))  # leader in a str
 
 # less ideal robots: acceleration limited to 0.3 m/s², 2 cm and 0.02 rad of noise, noise draw number 4
 r = S.simuler(S.CorrecteurMPC(S.MPC_REALISTE), accel=S.ACCEL_LISSEUR, bruit=S.BRUIT_LIDAR, graine=4)
+
+# the fixed MPC with a Kalman filter for the leader's speed
+r = S.simuler(S.CorrecteurMPC(S.replace(S.MPC_CORRIGE, estimateur="kalman")), bruit=S.BRUIT_LIDAR)
+
+# the observer alone: estimated (v, omega) from each new pose (t, (x, y, theta))
+import observateur as O
+est = O.EstimateurLeader("place", pole=0.6)        # or O.EstimateurLeader("kalman")
+v, w = est.mettre_a_jour(0.1, (0.05, 0.0, 0.0))
 ```
 
 | Name | Content |
 |---|---|
 | `CorrecteurP`, `CorrecteurPI` | The lab's P and PI, gains as fields (`kp_d`, `ki_d`, `d_opt`, …) |
 | `CorrecteurMPC(reglages)` | MPC; `MPC_TP` is the lab's version, `MPC_CORRIGE` the fixed one, `MPC_REALISTE` the fixed one for less ideal robots |
-| `ReglagesMPC` | Horizon, commands per horizon, weights, bounds, output filter, each fix as a switch, the acceleration limit of the model (`accel`) and the poses used for the leader's speed (`fenetre_vitesse`) |
+| `ReglagesMPC` | Horizon, commands per horizon, weights, bounds, output filter, each fix as a switch, the acceleration limit of the model (`accel`), and the leader's speed estimate (`estimateur`: `"poses"` with `fenetre_vitesse` poses, `"place"` with `pole_observateur`, or `"kalman"`) |
+| `EstimateurPoses`, `observateur.EstimateurLeader` | The leader's speed estimators; `mettre_a_jour(t, pose)` returns `(v, ω)` |
 | `simuler(...)` | Runs a scenario; returns `t`, `leader`, `suiveur`, `d`, the commands, the follower's real velocity and the MPC solve times. `accel` and `bruit` make the robots less ideal, `graine` picks the noise draw |
 | `Simulation` | The same, one 10 ms step at a time (used by the interface) |
 | `ACCEL_LISSEUR`, `BRUIT_LIDAR` | 0.3 m/s² and 0.9 rad/s²; 2 cm and 0.02 rad |
@@ -82,7 +93,7 @@ r = S.simuler(S.CorrecteurMPC(S.MPC_REALISTE), accel=S.ACCEL_LISSEUR, bruit=S.BR
 .\.venv\Scripts\python test_suivi.py       # or: pytest test_suivi.py
 ```
 
-Nineteen checks in about 40 s:
+Twenty-two checks in about 50 s:
 
 - the unicycle step against a fine integration, and the angle wrapping;
 - the P and PI against the lab's code;
@@ -98,12 +109,15 @@ Nineteen checks in about 40 s:
 - the roughness of the command measured per control step, whatever the loop period;
 - the leader's speed estimated over several poses;
 - the noise: its standard deviation, and the same run for the same draw;
-- with limited acceleration and noise, P and the fixed MPC outside the limits and the realistic MPC inside.
+- with limited acceleration and noise, P and the fixed MPC outside the limits and the realistic MPC inside;
+- the leader's observer: placed poles where asked, Kalman gain stable and slower for a noisier sensor;
+- the observers exact on a straight line and on a rotation through 180°;
+- Kalman in the MPC: as precise as the two-pose difference, with a much smoother command.
 
 ## Figures
 
 ```powershell
-.\.venv\Scripts\python figures_rapport.py                  # all figures (about 9 min)
+.\.venv\Scripts\python figures_rapport.py                  # all figures (about 10 min)
 .\.venv\Scripts\python figures_rapport.py comparaison      # only some of them
 .\.venv\Scripts\python figures_rapport.py capture_appli    # screenshot of the interface (needs a display)
 ```
