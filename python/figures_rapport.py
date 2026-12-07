@@ -1,6 +1,6 @@
 """Figures of the main README, written to ../docs/figures/.
 
-    python figures_rapport.py                 # all of them (about 3 min)
+    python figures_rapport.py                 # all of them (about 9 min)
     python figures_rapport.py comparaison     # only some
     python figures_rapport.py capture_appli   # screenshot of the interface (needs a display)
 """
@@ -21,7 +21,8 @@ import observateur as O
 import suivi as S
 
 DOSSIER = Path(__file__).resolve().parent.parent / "docs" / "figures"
-COUL = {"P": "#2F6DB5", "PI": "#2E9E5B", "MPC (lab)": "#C0392B", "MPC (fixed)": "#8E44AD", "leader": "#333333"}
+COUL = {"P": "#2F6DB5", "PI": "#2E9E5B", "MPC (lab)": "#C0392B", "MPC (fixed)": "#8E44AD",
+        "MPC (realistic)": "#D68910", "leader": "#333333"}
 plt.rcParams.update({"figure.dpi": 110, "savefig.dpi": 110, "axes.spines.top": False, "axes.spines.right": False,
                      "axes.grid": True, "grid.alpha": 0.3, "font.size": 10, "legend.frameon": False})
 
@@ -29,7 +30,8 @@ plt.rcParams.update({"figure.dpi": 110, "savefig.dpi": 110, "axes.spines.top": F
 def _faire(nom):
     return {"P": S.CorrecteurP, "PI": S.CorrecteurPI,
             "MPC (lab)": lambda: S.CorrecteurMPC(S.MPC_TP),
-            "MPC (fixed)": lambda: S.CorrecteurMPC(S.MPC_CORRIGE)}[nom]()
+            "MPC (fixed)": lambda: S.CorrecteurMPC(S.MPC_CORRIGE),
+            "MPC (realistic)": lambda: S.CorrecteurMPC(S.MPC_REALISTE)}[nom]()
 
 
 NOMS = ("P", "PI", "MPC (lab)", "MPC (fixed)")
@@ -324,7 +326,95 @@ def capture_appli():
     app.mainloop()
 
 
-TOUTES = (scenario, retard_mpc, comparaison, trajectoires, tableau, ablation, lenteur, poids, observateur)
+# ---------------------------------------------------------------- realism: acceleration limits and noise
+
+REALISTES = ("P", "PI", "MPC (fixed)", "MPC (realistic)")
+GRAINES = range(5)
+
+
+def _hors(b):
+    return b["t_trop_pres"] + b["t_trop_loin"]
+
+
+def acceleration():
+    """Time outside the limits and spread of the distance against the acceleration limit, no noise."""
+    accels = (0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(13, 4.3))
+    for nom in REALISTES:
+        hors, std = [], []
+        for av in accels:
+            lim = (av, 3 * av)
+            c = (S.CorrecteurMPC(replace(S.MPC_REALISTE, accel=lim)) if nom == "MPC (realistic)"
+                 else _faire(nom))
+            r = S.bilan(S.simuler(c, accel=lim))
+            hors.append(_hors(r))
+            std.append(r["ecart_type"])
+        lab = "MPC (realistic), told the limit" if nom == "MPC (realistic)" else nom
+        a.plot(accels, hors, "o-", color=COUL[nom], label=lab)
+        b.plot(accels, std, "o-", color=COUL[nom], label=lab)
+    for ax in (a, b):
+        ax.set_xlabel("acceleration limit of both robots (m/s², and 3× that in rad/s²)")
+        ax.axvline(S.ACCEL_LISSEUR[0], color="#777", lw=0.8, ls=":")
+    a.set_ylabel("s (run of 50 s)")
+    a.set_title("Time outside [0.5 m, 1.5 m]")
+    b.set_ylabel("m")
+    b.set_yscale("log")
+    b.set_title("Standard deviation of the distance")
+    a.legend()
+    _sauver(fig, "11_acceleration.png")
+
+
+def bruit():
+    """Roughness of the command and spread of the distance against the measurement noise, no acceleration limit."""
+    sigmas = (0.0, 0.005, 0.01, 0.02, 0.03, 0.04)
+    variantes = (("P", "P"), ("PI", "PI"), ("MPC (fixed)", "fixed MPC, speed from 2 poses"),
+                 ("MPC (realistic)", "fixed MPC, speed from 4 poses"))
+    fig, (a, b) = plt.subplots(1, 2, figsize=(13, 4.3))
+    for nom, lab in variantes:
+        agit, std = [], []
+        for sg in sigmas:
+            c = lambda: (S.CorrecteurMPC(replace(S.MPC_CORRIGE, fenetre_vitesse=4)) if nom == "MPC (realistic)"
+                         else _faire(nom))
+            bs = [S.bilan(S.simuler(c(), bruit=(sg, sg), graine=g)) for g in range(3)]
+            agit.append(np.mean([x["agitation_v"] for x in bs]))
+            std.append(np.mean([x["ecart_type"] for x in bs]))
+        a.plot(np.array(sigmas) * 100, agit, "o-", color=COUL[nom], label=lab)
+        b.plot(np.array(sigmas) * 100, std, "o-", color=COUL[nom], label=lab)
+    for ax in (a, b):
+        ax.set_xlabel("noise on x, y (cm) and on the yaw (×0.01 rad), standard deviation")
+        ax.axvline(S.BRUIT_LIDAR[0] * 100, color="#777", lw=0.8, ls=":")
+    a.set_ylabel("m/s²")
+    a.set_title("Roughness of v: std of its change per period / Δt")
+    b.set_ylabel("m")
+    b.set_title("Standard deviation of the distance")
+    a.legend()
+    _sauver(fig, "12_bruit.png")
+
+
+def realisme():
+    """The four followers with both: acceleration limited to 0.3 m/s^2 and 2 cm / 0.02 rad of noise."""
+    kw = dict(accel=S.ACCEL_LISSEUR, bruit=S.BRUIT_LIDAR)
+    fig, axs = plt.subplots(4, 1, figsize=(12, 9), sharex=True)
+    for ax, nom in zip(axs, REALISTES):
+        r = S.simuler(_faire(nom), graine=0, **kw)
+        hors = [_hors(S.bilan(S.simuler(_faire(nom), graine=g, **kw))) for g in GRAINES]
+        _bandes(ax)
+        ax.axhline(r["d_opt"], color="#777", lw=0.8, ls=":")
+        ax.plot(r["t"], r["d"], color=COUL[nom], lw=1.2)
+        b = S.bilan(r)
+        ax.set_ylim(0, 2.9)
+        ax.set_ylabel("m")
+        ax.set_title(f"{nom}: range {b['min']:.2f} to {b['max']:.2f} m, std {b['ecart_type']:.3f} m; "
+                     f"outside the limits {np.mean(hors):.1f} s on average over {len(GRAINES)} noise draws",
+                     loc="left", fontsize=10)
+    axs[-1].set_xlabel("time (s)")
+    fig.suptitle("Acceleration limited to 0.3 m/s² and 0.9 rad/s², noise 2 cm and 0.02 rad", y=0.995)
+    fig.tight_layout()
+    _sauver(fig, "13_realisme.png")
+
+
+TOUTES = (scenario, retard_mpc, comparaison, trajectoires, tableau, ablation, lenteur, poids, observateur,
+          acceleration, bruit, realisme)
 
 if __name__ == "__main__":
     demandees = sys.argv[1:]

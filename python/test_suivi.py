@@ -137,6 +137,76 @@ def test_observateur_poly_car():
     assert np.abs(e[-1]).max() < 1e-6
 
 
+def test_rampe_d_acceleration():
+    """The velocity moves towards the command at no more than the limit; without a limit it jumps there."""
+    v = np.zeros(2)
+    for _ in range(50):                                 # 0.5 s at 0.3 m/s^2 and 0.9 rad/s^2
+        v = S.rampe(v, [0.7, -3.0], S.ACCEL_LISSEUR, S.PAS)
+    assert np.allclose(v, [0.15, -0.45])
+    assert np.allclose(S.rampe(v, [0.7, -3.0], None, S.PAS), [0.7, -3.0])
+    r = S.simuler(S.CorrecteurP(), accel=S.ACCEL_LISSEUR, duree=10.0)
+    dv = np.abs(np.diff(r["vit_suiveur"], axis=0)) / S.PAS
+    assert (dv <= np.array(S.ACCEL_LISSEUR) + 1e-9).all()
+    # the MPC's smooth ramp stays close to the clip
+    vs = np.linspace(-1, 1, 41)
+    assert np.abs(S.rampe_douce(0.0, vs, 0.3, S.DT) - S.rampe(0.0, vs, 0.3, S.DT)).max() < 0.008
+
+
+def test_changement_de_suiveur():
+    """Keyboard mode: a new MPC starts from the speed the follower already has, not from rest."""
+    sim = S.Simulation(S.CorrecteurP(), clavier=True, accel=S.ACCEL_LISSEUR)
+    sim.manette = (S.JOY_V, 0.0)
+    for _ in range(300):
+        sim.pas()
+    assert sim.vF[0] > 0.3
+    sim.remplacer(S.CorrecteurMPC(S.MPC_REALISTE))
+    assert np.allclose(sim.correcteur.vit, sim.vF)
+
+
+def test_agitation_selon_la_periode():
+    """The roughness is measured per control step, whatever the loop period."""
+    for periode in (0.1, 0.3):
+        r = S.simuler(S.CorrecteurP(), periode=periode, duree=10.0)
+        k = int(round(periode / S.PAS))
+        attendu = np.std(np.diff(r["cmd_suiveur"][::k, 0])) / periode
+        assert np.isclose(S.agitation(r), attendu) and S.agitation(r) > 0
+
+
+def test_vitesse_du_leader():
+    """Least-squares speed: close to exact on a circle, and a finite difference with two poses."""
+    poses, e = [], np.array([0.0, 0.0, 3.0])
+    for k in range(6):                                  # 0.4 m/s, 0.8 rad/s; the heading crosses 180 deg
+        poses.append((k * S.DT, S.mesure(e)))
+        e = S.avancer(e, 0.4, 0.8, S.DT)
+    v, w = S.vitesse_leader(poses)
+    assert abs(w - 0.8) < 1e-9 and abs(v - 0.4) < 0.005    # a line fitted on an arc is a little shorter
+    (t0, p0), (t1, p1) = poses[-2:]
+    cap = p0[2] + S.angle(p1[2] - p0[2]) / 2
+    fd = ((p1[0] - p0[0]) * math.cos(cap) + (p1[1] - p0[1]) * math.sin(cap)) / S.DT
+    assert np.isclose(S.vitesse_leader(poses[-2:])[0], fd)
+
+
+def test_bruit_reproductible():
+    """The noise has the asked standard deviation and the same seed gives the same run."""
+    rng = np.random.default_rng(1)
+    m = np.array([S.mesure([1.0, 2.0, 0.5], S.BRUIT_LIDAR, rng) for _ in range(4000)])
+    assert np.allclose(m.std(0), [0.02, 0.02, 0.02], rtol=0.06)
+    r1 = S.simuler(S.CorrecteurP(), bruit=S.BRUIT_LIDAR, graine=3, duree=5.0)
+    r2 = S.simuler(S.CorrecteurP(), bruit=S.BRUIT_LIDAR, graine=3, duree=5.0)
+    assert np.array_equal(r1["d"], r2["d"])
+
+
+def test_realisme():
+    """Acceleration limited to 0.3 m/s^2 and noise of 2 cm: P and the fixed MPC leave the limits, the MPC that
+    knows the acceleration limit and estimates the leader's speed over 4 poses does not (README section 11)."""
+    kw = dict(accel=S.ACCEL_LISSEUR, bruit=S.BRUIT_LIDAR, graine=0)
+    hors = lambda b: b["t_trop_pres"] + b["t_trop_loin"]
+    assert hors(S.bilan(S.simuler(S.CorrecteurP(), **kw))) > 5.0
+    assert hors(S.bilan(S.simuler(S.CorrecteurMPC(S.MPC_CORRIGE), **kw))) > 1.0
+    b = S.bilan(S.simuler(S.CorrecteurMPC(S.MPC_REALISTE), **kw))
+    assert hors(b) == 0.0 and b["echecs"] == 0 and b["calcul_moyen_ms"] < 50
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_")]
     for n, f in tests:

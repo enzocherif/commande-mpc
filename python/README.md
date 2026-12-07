@@ -30,12 +30,15 @@ python -m venv .venv
 .\.venv\Scripts\python app_suivi.py
 ```
 
-- **Follower**: P, PI, the lab's MPC or the fixed MPC.
+- **Follower**: P, PI, the lab's MPC, the fixed MPC, or the realistic MPC (the fixed one that knows the
+  acceleration limit and estimates the leader's speed over 4 poses).
 - **Leader**:
   - **Script** plays the 50 s run of the README, the same for every follower.
   - **Keyboard** lets you drive the leader with the arrow keys (or ZQSD / WASD), at up to 0.5 m/s and 90°/s,
     like the lab's joystick. In this mode, changing the follower keeps the robots where they are.
 - **Leader stops above 1.4 m** turns on the safety rule of `joy_controller_mpc2.py`.
+- **Robots**: limit the acceleration of both robots (m/s², and 3 times that in rad/s²), and add noise to the
+  measured poses (cm on x and y, the same number ×0.01 rad on the yaw).
 - **Computer**: the loop period (0.1 s in the lab) and a delay of the command, to see what a slow computer does.
 - **Settings**: the target distance, and the MPC horizon N.
 - **View**:
@@ -57,16 +60,20 @@ print(S.bilan(r))                                              # mean 1.08 m, mi
 r = S.simuler(S.CorrecteurPI(), periode=0.3, retard=0.2)       # slow loop, delayed command
 g = S.replace(S.MPC_CORRIGE, horizon=30, d_opt=0.9)            # another MPC setting
 r = S.simuler(S.CorrecteurMPC(g), scenario=((20, 0.5, 0.0),))  # leader in a straight line
+
+# less ideal robots: acceleration limited to 0.3 m/s², 2 cm and 0.02 rad of noise, noise draw number 4
+r = S.simuler(S.CorrecteurMPC(S.MPC_REALISTE), accel=S.ACCEL_LISSEUR, bruit=S.BRUIT_LIDAR, graine=4)
 ```
 
 | Name | Content |
 |---|---|
 | `CorrecteurP`, `CorrecteurPI` | The lab's P and PI, gains as fields (`kp_d`, `ki_d`, `d_opt`, …) |
-| `CorrecteurMPC(reglages)` | MPC; `MPC_TP` is the lab's version, `MPC_CORRIGE` the fixed one |
-| `ReglagesMPC` | Horizon, commands per horizon, weights, bounds, output filter, and each fix as a switch |
-| `simuler(...)` | Runs a scenario; returns `t`, `leader`, `suiveur`, `d`, the commands and the MPC solve times |
+| `CorrecteurMPC(reglages)` | MPC; `MPC_TP` is the lab's version, `MPC_CORRIGE` the fixed one, `MPC_REALISTE` the fixed one for less ideal robots |
+| `ReglagesMPC` | Horizon, commands per horizon, weights, bounds, output filter, each fix as a switch, the acceleration limit of the model (`accel`) and the poses used for the leader's speed (`fenetre_vitesse`) |
+| `simuler(...)` | Runs a scenario; returns `t`, `leader`, `suiveur`, `d`, the commands, the follower's real velocity and the MPC solve times. `accel` and `bruit` make the robots less ideal, `graine` picks the noise draw |
 | `Simulation` | The same, one 10 ms step at a time (used by the interface) |
-| `bilan(r)` | Mean, min, max and standard deviation of the distance, RMS error, time outside the limits |
+| `ACCEL_LISSEUR`, `BRUIT_LIDAR` | 0.3 m/s² and 0.9 rad/s²; 2 cm and 0.02 rad |
+| `bilan(r)` | Mean, min, max and standard deviation of the distance, RMS error, time outside the limits, roughness of the speed command |
 | `SCENARIO` | The leader script: `(duration s, v m/s, ω rad/s)` |
 
 ## Checks
@@ -75,7 +82,7 @@ r = S.simuler(S.CorrecteurMPC(g), scenario=((20, 0.5, 0.0),))  # leader in a str
 .\.venv\Scripts\python test_suivi.py       # or: pytest test_suivi.py
 ```
 
-Thirteen checks in about 20 s:
+Nineteen checks in about 40 s:
 
 - the unicycle step against a fine integration, and the angle wrapping;
 - the P and PI against the lab's code;
@@ -85,12 +92,18 @@ Thirteen checks in about 20 s:
 - the leader's stop and its hysteresis;
 - the largest change of distance in one period;
 - the MPC solve time;
-- the observer of `poly_car.m`.
+- the observer of `poly_car.m`;
+- the acceleration ramp, and its smooth version in the MPC;
+- a new follower in keyboard mode starts from the speed the robot already has;
+- the roughness of the command measured per control step, whatever the loop period;
+- the leader's speed estimated over several poses;
+- the noise: its standard deviation, and the same run for the same draw;
+- with limited acceleration and noise, P and the fixed MPC outside the limits and the realistic MPC inside.
 
 ## Figures
 
 ```powershell
-.\.venv\Scripts\python figures_rapport.py                  # all figures (about 4 min)
+.\.venv\Scripts\python figures_rapport.py                  # all figures (about 9 min)
 .\.venv\Scripts\python figures_rapport.py comparaison      # only some of them
 .\.venv\Scripts\python figures_rapport.py capture_appli    # screenshot of the interface (needs a display)
 ```

@@ -12,6 +12,7 @@ This repository adds a Python version that runs without ROS:
 - a simulation of the two robots;
 - the three controllers as written in the report's appendix;
 - an MPC with its problems fixed;
+- a test of the followers on less ideal robots: limited acceleration and noisy sensors;
 - the figures below, recomputed;
 - an interface where you drive the leader yourself.
 
@@ -263,19 +264,93 @@ B_d = \begin{pmatrix}0.58\\ -1.06\\ 0.45\end{pmatrix},\quad C = (1\ 0\ 0)$$
 - **Table 8.** It swaps the P and PI rows relative to Table 7 and the text. Section 5 uses the text: P 1.065 m,
   PI 1.067 m.
 
-## 11. Limits
+## 11. Less ideal robots: limited acceleration and noisy sensors
+
+Everything above assumes perfect robots: a new speed is reached at once, and the poses are exact (the lab's
+motion capture is close to that). Two effects are added here, both switchable in the simulation and in the
+interface.
+
+- **Acceleration limit.** Each robot moves its velocity towards the command at no more than $a$ (m/s²) and $3a$
+  (rad/s²):
+
+  $$v_{k+1} = v_k + \operatorname{clip}\left(u_k - v_k,\ -a\,\Delta t,\ a\,\Delta t\right)$$
+ight)$$
+
+  A Kobuki's real limit depends on the velocity smoother it runs and was not measured in the lab, so $a$ is swept
+  from 0.15 to 1 m/s². The detailed runs use 0.3 m/s² (0.9 rad/s²), a cautious smoother.
+- **Sensor noise.** White noise is added to the measured $x$, $y$ and yaw, with a standard deviation of 2 cm and
+  0.02 rad (about 1°). That is the order of a lidar or of odometry, not of a motion capture.
+
+One more follower is tested, the **realistic MPC**. It is the fixed MPC with two changes:
+
+- **It knows the acceleration limit.** Its prediction model includes the limit, with a tanh in place of the clip:
+  $v_{k+1} = v_k + a\Delta t\,\tanh\big((u_k - v_k)/(a\Delta t)\big)$. With the clip, the cost is flat for every
+  command beyond what the robot can reach in one step. The solver then sees no slope and stops early: in a first
+  version, knowing the limit made the MPC *worse* in the tight turn. The tanh differs from the clip by less than
+  8 mm/s and keeps a slope.
+- **It estimates the leader's speed over 4 poses** (0.3 s), as the least-squares slopes of $x$, $y$ and the
+  unwrapped heading against time, instead of the difference of the last two poses.
+
+**Acceleration alone.** Above 0.4 m/s² the limit changes little. Below that, the fixed MPC fails first: its model
+believes the follower can stop or turn at once, so its plans are wrong. At 0.3 m/s² it is outside the limits for
+3.5 s. The realistic MPC, told the limit, stays inside down to 0.15 m/s². P and PI hold up to 0.3 m/s² and fail
+below. Above 0.4 m/s² the realistic MPC is a little less precise than the fixed one: its 4-pose estimate of the
+leader lags.
+
+![Acceleration limit](docs/figures/11_acceleration.png)
+
+**Noise alone.** Nobody leaves the limits at 2 cm, but the commands get rough. The P multiplies the noise on the
+distance by its gain of 10: its speed command changes by 5 m/s² from one period to the next, against 0.4 m/s²
+without noise. The fixed MPC differentiates the leader's poses, which amplifies the noise as well. The 4-pose
+estimate halves that roughness, at the cost of a little lag (std of the distance 0.030 m instead of 0.028 m at
+2 cm).
+
+![Sensor noise](docs/figures/12_bruit.png)
+
+**Both together.** Here the picture changes. The table gives the mean over 5 noise draws (worst draw in brackets):
+
+| Follower | Std of the distance | Range over the 5 draws | Out of [0.5, 1.5] | Roughness of $v$ |
+|---|---|---|---|---|
+| P | 0.517 m | 0.00 to 2.79 m | 11.3 s (20.1 s) | 2.3 m/s² |
+| PI | 0.541 m | 0.20 to 4.08 m | 11.2 s (26.9 s) | 1.3 m/s² |
+| MPC (fixed) | 0.229 m | 0.50 to 2.21 m | 3.0 s (6.1 s) | 1.8 m/s² |
+| MPC (realistic) | **0.094 m** | **0.60 to 1.33 m** | **0 s (0 s)** | 1.1 m/s² |
+
+![Both effects](docs/figures/13_realisme.png)
+
+Each effect alone is harmless for the P and the PI, but together they make them fail. Their noisy commands use up
+the small acceleration budget: the robot spends it following the noise, so when the leader turns back on the
+spot (t ≈ 20 s), the follower cannot turn in time and the distance runs away. The realistic MPC plans with the
+limit and gets a smoother estimate of the leader, so it is the only follower that stays inside the limits.
+
+The price is a model that must match the robot. On the ideal robots, the realistic MPC believes in limits that
+are not there. It is then the least precise of the four (std 0.074 m against 0.023 m for the fixed MPC), though
+still inside the limits. It also takes about twice as long per step as the fixed MPC (about 20 ms), which still
+fits in the 100 ms period. On a real Kobuki, the limit would have to be measured, for example from a speed step
+logged on the `odom` topic.
+
+Its velocity at the start of each prediction is not measured: it is the last command, ramped at the
+acceleration limit. Feeding it the measured velocity (the `odom` twist) instead was tried. It helps on ideal
+robots (std 0.050 m instead of 0.074 m), but hurts when the command is delayed. With a delay, the believed
+velocity runs ahead of the real one, which is roughly the velocity the robot will have when the new command
+lands, so it partly makes up for the delay. With 0.3 m/s², no noise and 0.4 s of delay, the realistic MPC is
+outside the limits for 0.7 s with the believed velocity and 2.8 s with the measured one. Neither version models
+the delay itself: with 0.2 s of delay it stays inside the limits, but 20 of its steps cannot meet them.
+
+## 12. Limits
 
 - The cable is not modelled: neither its tension nor its drag. The report did not model it either, nor attach it
   in the experiments.
-- **Ideal measurements and robots.** The poses are exact, with no motion-capture noise, and the robots have no
-  acceleration limit.
+- **Simple robot and sensor models.** §11 adds an acceleration limit and white noise, with values that are
+  plausible but not measured. There is no wheel slip, no motor dynamics beyond the limit, and no noise
+  correlated in time, such as odometry drift.
 - **Scripted leader.** The leader follows a script, not a person. A person reacts to the follower, and the
   report's leader did not move exactly like this.
 - **Assumed MPC details.** The cost of `pympc` is reconstructed from the parameters in the appendix: the exact
   weights per step and the handling of the heading are assumptions. The analysis of §3 does not depend on them:
   it only needs one held command and a fixed target.
 
-## 12. Repository
+## 13. Repository
 
 ```
 python/
@@ -283,7 +358,7 @@ python/
   observateur.py       observer of poly_car.m (Ackermann's formula)
   app_suivi.py         interface: run the script or drive the leader with the keyboard
   figures_rapport.py   figures of this README
-  test_suivi.py        13 checks
+  test_suivi.py        19 checks
 mpc.py                 MPC draft of the project (ROS 1)
 poly_car.m             observer exercise (MATLAB)
 schema_mpc_control     diagram of the MPC loop (Graphviz)

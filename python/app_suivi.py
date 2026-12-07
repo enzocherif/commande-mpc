@@ -3,7 +3,8 @@
     python app_suivi.py
 
 Left column: the follower's controller, the leader (scripted run or driven with the keyboard), the leader's
-stop above 1.4 m, how slow the computer is (loop period, delay), the target distance and the MPC horizon.
+stop above 1.4 m, the robots' acceleration limit and the sensor noise, how slow the computer is (loop period,
+delay), the target distance and the MPC horizon.
 Centre: the two robots seen from above, the cable coloured by its state, and for the MPC its predicted path.
 Right: the distance between the robots and the follower's commands.
 """
@@ -50,6 +51,9 @@ CORRECTEURS = {
                 "limits on the next step only", lambda: S.CorrecteurMPC(S.MPC_TP)),
     "MPC fixed": ("Predicted leader, limits over the whole horizon, 4 commands, wrapped heading, "
                   "target 1 m", lambda: S.CorrecteurMPC(S.MPC_CORRIGE)),
+    "MPC real": ("The fixed MPC that also knows the robots' acceleration limit (when it is on) and "
+                 "estimates the leader's speed over 4 poses",
+                 lambda: S.CorrecteurMPC(S.MPC_REALISTE)),
 }
 VITESSES = {"×½": 0.5, "×1": 1.0, "×2": 2.0, "×4": 4.0}
 DEMI_VUE = 2.6            # half width of the floor shown (m)
@@ -160,6 +164,13 @@ class Appli(ctk.CTk):
         self._note(p, "Script: the same 50 s run for every follower. Keyboard: arrows (or ZQSD / WASD) drive "
                       "the leader at up to 0.5 m/s and 90°/s.")
         self.arret = self._case(p, "Leader stops above 1.4 m (until 1.1 m)", self._reglage_change)
+
+        self._titre(p, "Robots")
+        self.limite = self._case(p, "Limit the acceleration", self._reglage_change)
+        self.accel = self._curseur(p, "acceleration", 0.1, 1.0, 0.05, S.ACCEL_LISSEUR[0], "{:.2f} m/s²")
+        self.bruit = self._curseur(p, "sensor noise", 0.0, 4.0, 0.5, 0.0, "{:.1f} cm")
+        self._note(p, "Both robots reach a new speed at the acceleration given, and 3 times that in rad/s². "
+                      "The noise is added to the measured x, y (cm) and yaw (cm → ×0.01 rad).")
 
         self._titre(p, "Computer")
         self.periode = self._curseur(p, "loop period", 0.1, 0.5, 0.05, 0.1, "{:.2f} s")
@@ -280,10 +291,23 @@ class Appli(ctk.CTk):
         if isinstance(c, S.CorrecteurMPC):
             g = c.reglages
             n = int(round(self.horizon.var.get()))
-            c = S.CorrecteurMPC(replace(g, d_opt=d, horizon=n, blocs=min(g.blocs, n)))
+            g = replace(g, d_opt=d, horizon=n, blocs=min(g.blocs, n))
+            if nom == "MPC real":                                    # its model has the robots' limit
+                g = replace(g, accel=self._accel())
+            c = S.CorrecteurMPC(g)
         else:
             c.d_opt = d
         return c
+
+    def _accel(self):
+        if not self.limite.get():
+            return None
+        a = round(self.accel.var.get(), 2)
+        return (a, round(3 * a, 2))
+
+    def _bruit(self):
+        b = round(self.bruit.var.get(), 1) / 100
+        return (b, b)
 
     def _correcteur_change(self) -> None:
         self._defaut_cible()
@@ -295,6 +319,7 @@ class Appli(ctk.CTk):
                 abs(self.retard.var.get() - self.sim.retard) < 1e-9:
             self.sim.remplacer(self._nouveau_correcteur())       # keep driving, new follower
             self.sim.arret_leader = bool(self.arret.get())
+            self.sim.accel, self.sim.bruit = self._accel(), self._bruit()
             self.ligne_cible.set_ydata([self.cible.var.get()] * 2)
             self.fond = None
             return
@@ -304,7 +329,7 @@ class Appli(ctk.CTk):
         clavier = self.mode.get() == "Keyboard"
         self.sim = S.Simulation(self._nouveau_correcteur(), periode=round(self.periode.var.get(), 2),
                                 retard=round(self.retard.var.get(), 2), arret_leader=bool(self.arret.get()),
-                                clavier=clavier)
+                                clavier=clavier, accel=self._accel(), bruit=self._bruit())
         self.t_reel = None
         self.lecture = True
         self.bouton_lecture.configure(text="Pause")

@@ -28,6 +28,8 @@ D_MIN, D_MAX = 0.5, 1.5       # cable: collision below 0.5 m, too much tension a
 D_SECU = 1.4                  # extra limit of the lab's MPC
 ARRET, REPRISE = 1.4, 1.1     # leader stops above 1.4 m and drives again below 1.1 m (joy_controller_mpc2)
 JOY_V, JOY_W = 0.5, 0.5 * math.pi   # leader full stick: 0.5 m/s and 90 deg/s
+ACCEL_LISSEUR = (0.3, 0.9)    # acceleration limits (m/s^2, rad/s^2) of a cautious velocity smoother (not measured)
+BRUIT_LIDAR = (0.02, 0.02)    # measurement noise (m, rad), standard deviation: lidar or odometry, not motion capture
 
 # Scripted joystick of the leader: (duration s, v m/s, omega rad/s). One run of 50 s with the situations
 # the report describes: straight lines at full speed, curves, stops, a half-turn on the spot that brings the leader
@@ -66,9 +68,28 @@ def avancer(etat, v, w, dt):
                      y - v / w * (math.cos(th + w * dt) - math.cos(th)), th + w * dt])
 
 
-def mesure(etat):
-    """What the motion capture gives: the same pose with the yaw wrapped to [-pi, pi)."""
-    return np.array([etat[0], etat[1], float(angle(etat[2]))])
+def mesure(etat, bruit=(0.0, 0.0), rng=None):
+    """What the sensor gives: the pose with the yaw wrapped to [-pi, pi), plus white noise of standard deviation
+    bruit = (position m, yaw rad). The lab's motion capture is close to bruit = (0, 0)."""
+    x, y, th = etat
+    if rng is not None and (bruit[0] or bruit[1]):
+        x, y = x + bruit[0] * rng.standard_normal(), y + bruit[0] * rng.standard_normal()
+        th = th + bruit[1] * rng.standard_normal()
+    return np.array([x, y, float(angle(th))])
+
+
+def rampe(vit, cible, accel, dt):
+    """Velocity (v, omega) moving towards the command at no more than accel = (m/s^2, rad/s^2); None: at once."""
+    if accel is None:
+        return np.asarray(cible, float)
+    return vit + np.clip(np.asarray(cible) - vit, -np.asarray(accel) * dt, np.asarray(accel) * dt)
+
+
+def rampe_douce(vit, cible, accel, dt):
+    """rampe() with a tanh instead of the clip, for the MPC's model: a clip is flat beyond the reachable velocity,
+    so the solver sees no gradient there and stops; tanh keeps a slope and differs from the clip by little."""
+    m = np.asarray(accel) * dt
+    return vit + m * np.tanh((np.asarray(cible) - vit) / m)
 
 
 def joystick(t, scenario=SCENARIO):
@@ -158,6 +179,9 @@ class ReglagesMPC:
     r_delta: float = 0.0                 # weight on the command changes
     marge: float = 0.0                   # safety margin inside [d_min, 1.4]
     poids_contrainte: float = 1e4        # penalty that stands for the hard constraints
+    # realism (section 11 of the README)
+    accel: tuple | None = None           # acceleration limits known to the model; None: velocities change at once
+    fenetre_vitesse: int = 2             # leader poses used to estimate its speed (2: finite difference)
     nom: str = "MPC (lab)"
 
 
@@ -166,6 +190,8 @@ MPC_CORRIGE = ReglagesMPC(
     blocs=4, bornes_v=(-V_MAX, V_MAX), bornes_w=(-W_MAX, W_MAX), filtre=1.0, seuil_init=0.0,
     angle_continu=True, predire_leader=True, contrainte_horizon=True, poids_distance=50.0, r_delta=2.0,
     q=(0.3, 0.3, 0.3), r=1.0, marge=0.1, d_opt=1.0, nom="MPC (fixed)")
+# the fixed MPC that knows the acceleration limits and estimates the leader's speed over 0.3 s of noisy poses
+MPC_REALISTE = replace(MPC_CORRIGE, accel=ACCEL_LISSEUR, fenetre_vitesse=4, nom="MPC (realistic)")
 
 
 class CorrecteurMPC:
@@ -186,9 +212,10 @@ class CorrecteurMPC:
         g = self.reglages
         self.u_prec = np.zeros(2)                 # last published command (filter, command changes)
         self.U = np.zeros((g.blocs, 2))           # last solution, warm start
-        self.leader_prec = None
         self.t_prec = None
+        self.poses = deque(maxlen=max(2, g.fenetre_vitesse))   # (t, leader pose) for its speed
         self.twist_leader = np.zeros(2)
+        self.vit = np.zeros(2)                    # follower's velocity as the model believes it (accel limits)
         self.n_echecs = 0                         # steps where no command meets the distance limits
         self.info = {}
         n_v, n_w = 15, 17
@@ -207,8 +234,13 @@ class CorrecteurMPC:
         u = U[:, idx, :]
         x = np.empty((B, g.horizon, 3))
         px, py, th = np.full(B, x0[0]), np.full(B, x0[1]), np.full(B, x0[2])
+        vit = np.tile(self.vit, (B, 1))
         for k in range(g.horizon):
-            v, w = u[:, k, 0], u[:, k, 1]
+            if g.accel is None:
+                v, w = u[:, k, 0], u[:, k, 1]
+            else:
+                vit = rampe_douce(vit, u[:, k, :], g.accel, DT)
+                v, w = vit[:, 0], vit[:, 1]
             px = px + v * np.cos(th) * DT
             py = py + v * np.sin(th) * DT
             th = th + w * DT
@@ -268,13 +300,16 @@ class CorrecteurMPC:
         t0 = time.perf_counter()
         leader = np.asarray(leader, float)
         x0 = np.asarray(suiveur, float)
-        if self.leader_prec is not None and t > self.t_prec:  # leader speed from the last two poses
-            dt = t - self.t_prec
-            dp = leader[:2] - self.leader_prec[:2]
-            v = (dp[0] * math.cos(leader[2]) + dp[1] * math.sin(leader[2])) / dt
-            w = float(angle(leader[2] - self.leader_prec[2])) / dt
-            self.twist_leader = 0.5 * self.twist_leader + 0.5 * np.array([v, w])
-        self.leader_prec, self.t_prec = leader.copy(), t
+        # the velocity reached since the last command, as the model believes it. With a delayed command this
+        # runs ahead of the real one, which is about the velocity the robot will have when the new command lands
+        if self.t_prec is not None and g.accel is not None:
+            self.vit = rampe(self.vit, self.u_prec, g.accel, max(t - self.t_prec, 0.0))
+        if self.poses and t > self.poses[-1][0]:
+            self.poses.append((t, leader.copy()))
+            self.twist_leader = 0.5 * self.twist_leader + 0.5 * vitesse_leader(self.poses)
+        elif not self.poses:
+            self.poses.append((t, leader.copy()))
+        self.t_prec = t
 
         L = self._leader_futur(leader)
         cible = L.copy()
@@ -336,6 +371,19 @@ class CorrecteurMPC:
         return U
 
 
+def vitesse_leader(poses):
+    """Leader's (v, omega) from its last poses [(t, (x, y, theta)), ...]: least-squares slopes of x, y and the
+    unwrapped heading against time. The fitted velocity is the mean one over the window, so it is projected on
+    the mean heading (the heading at the middle of the window)."""
+    t = np.array([p[0] for p in poses])
+    P = np.array([p[1] for p in poses])
+    th = np.unwrap(P[:, 2])
+    tc = t - t.mean()
+    pente = tc @ (np.column_stack([P[:, :2], th]) - [P[:, 0].mean(), P[:, 1].mean(), th.mean()]) / (tc @ tc)
+    cap = th.mean()
+    return np.array([pente[0] * math.cos(cap) + pente[1] * math.sin(cap), pente[2]])
+
+
 # ---------------------------------------------------------------- simulation
 
 class Simulation:
@@ -345,12 +393,16 @@ class Simulation:
     retard: time between the pose measurement and the command reaching the follower.
     arret_leader: leader stops above 1.4 m and drives again below 1.1 m, as in joy_controller_mpc2.py.
     clavier: the leader follows self.manette (v, omega) instead of the scenario.
+    accel: acceleration limits of both robots (m/s^2, rad/s^2), e.g. ACCEL_LISSEUR; None: velocities change at once.
+    bruit: standard deviation of the noise on the measured poses (m, rad), e.g. BRUIT_LIDAR; graine: its seed.
     """
 
     def __init__(self, correcteur, scenario=SCENARIO, periode=DT, retard=0.0, arret_leader=False,
-                 depart_suiveur=(-1.0, 0.0, 0.0), clavier=False):
+                 depart_suiveur=(-1.0, 0.0, 0.0), clavier=False, accel=None, bruit=(0.0, 0.0), graine=0):
         self.correcteur = correcteur
         self.scenario, self.periode, self.retard = scenario, periode, retard
+        self.accel, self.bruit = accel, tuple(bruit)
+        self.rng = np.random.default_rng(graine)
         self.arret_leader, self.clavier = arret_leader, clavier
         self.manette = (0.0, 0.0)
         correcteur.reinitialiser()
@@ -362,9 +414,11 @@ class Simulation:
         self.F = np.array(depart_suiveur, float)
         self.uL = np.zeros(2)
         self.uF = np.zeros(2)
+        self.vL = np.zeros(2)                        # velocities the robots really have (accel limits)
+        self.vF = np.zeros(2)
         self.file = deque()                          # (step at which it applies, command)
         self.stop = False
-        self.h = {k: [] for k in ("leader", "suiveur", "cmd_leader", "cmd_suiveur", "arret_leader")}
+        self.h = {k: [] for k in ("leader", "suiveur", "cmd_leader", "cmd_suiveur", "vit_suiveur", "arret_leader")}
         self.temps, self.echecs, self.predictions = [], [], {}
         self.info = {}
 
@@ -375,6 +429,8 @@ class Simulation:
     def remplacer(self, correcteur):
         """New follower controller, the robots stay where they are (keyboard mode)."""
         correcteur.reinitialiser()
+        if hasattr(correcteur, "vit"):                       # the robot is already moving
+            correcteur.vit = self.vF.copy()
         self.correcteur = correcteur
         self.file.clear()
 
@@ -391,7 +447,7 @@ class Simulation:
                     self.stop = False
             self.uL = np.array([0.0, 0.0] if self.stop else [v, w])
         if i % self.k_ctrl == 0:
-            u = self.correcteur.commande(mesure(L), mesure(F), i * PAS)
+            u = self.correcteur.commande(mesure(L, self.bruit, self.rng), mesure(F, self.bruit, self.rng), i * PAS)
             info = getattr(self.correcteur, "info", {})
             self.info = info
             if "temps" in info:
@@ -405,11 +461,13 @@ class Simulation:
         uF = np.array([np.clip(self.uF[0], -V_MAX, V_MAX), np.clip(self.uF[1], -W_MAX, W_MAX)])
         uL = np.array([np.clip(self.uL[0], -V_MAX, V_MAX), np.clip(self.uL[1], -W_MAX, W_MAX)])
         for k, val in (("leader", L), ("suiveur", F), ("cmd_leader", uL), ("cmd_suiveur", uF),
-                       ("arret_leader", self.stop)):
+                       ("vit_suiveur", self.vF), ("arret_leader", self.stop)):
             self.h[k].append(val)
         if integrer:
-            self.L = avancer(L, *uL, PAS)
-            self.F = avancer(F, *uF, PAS)
+            self.vL = rampe(self.vL, uL, self.accel, PAS)
+            self.vF = rampe(self.vF, uF, self.accel, PAS)
+            self.L = avancer(L, *self.vL, PAS)
+            self.F = avancer(F, *self.vF, PAS)
             self.i += 1
 
     def resultat(self):
@@ -419,7 +477,7 @@ class Simulation:
         c = self.correcteur
         return {"t": np.arange(n) * PAS, "leader": L, "suiveur": F,
                 "d": np.hypot(L[:, 0] - F[:, 0], L[:, 1] - F[:, 1]), "cmd_leader": h["cmd_leader"],
-                "cmd_suiveur": h["cmd_suiveur"], "arret_leader": h["arret_leader"].astype(bool),
+                "cmd_suiveur": h["cmd_suiveur"], "vit_suiveur": h["vit_suiveur"], "arret_leader": h["arret_leader"].astype(bool),
                 "periode": self.periode, "retard": self.retard, "nom": c.nom,
                 "d_opt": getattr(c, "d_opt", None) or c.reglages.d_opt,
                 "temps_calcul": np.array(self.temps), "echecs": np.array(self.echecs, bool),
@@ -427,15 +485,23 @@ class Simulation:
 
 
 def simuler(correcteur, scenario=SCENARIO, periode=DT, retard=0.0, arret_leader=False, duree=None,
-            depart_suiveur=(-1.0, 0.0, 0.0)):
+            depart_suiveur=(-1.0, 0.0, 0.0), accel=None, bruit=(0.0, 0.0), graine=0):
     """Simulate the pair over the scenario (see Simulation for the arguments)."""
     duree = duree_scenario(scenario) if duree is None else duree
-    sim = Simulation(correcteur, scenario, periode, retard, arret_leader, depart_suiveur)
+    sim = Simulation(correcteur, scenario, periode, retard, arret_leader, depart_suiveur,
+                     accel=accel, bruit=bruit, graine=graine)
     n = int(round(duree / PAS))
     for _ in range(n):
         sim.pas()
     sim.pas(integrer=False)
     return sim.resultat()
+
+
+def agitation(res):
+    """Roughness of the speed command: standard deviation of its change from one control step to the next,
+    divided by the loop period (m/s^2)."""
+    k = max(1, int(round(res["periode"] / PAS)))
+    return float(np.std(np.diff(res["cmd_suiveur"][::k, 0]))) / (k * PAS)
 
 
 def bilan(res, debut=2.0):
@@ -448,6 +514,7 @@ def bilan(res, debut=2.0):
          "rms": float(np.sqrt(np.mean((d - res["d_opt"]) ** 2))),
          "t_trop_pres": float((d < D_MIN).sum() * dt), "t_trop_loin": float((d > D_MAX).sum() * dt),
          "saut_max": float(np.max(np.abs(np.diff(ech)))),
+         "agitation_v": agitation(res),
          "distance_suiveur": float(np.sum(np.hypot(*np.diff(res["suiveur"][:, :2], axis=0).T)))}
     if len(res["temps_calcul"]):
         b["calcul_moyen_ms"] = 1e3 * float(res["temps_calcul"].mean())
