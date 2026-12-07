@@ -20,6 +20,7 @@ python -m venv .venv
 | `suivi.py` | Unicycle robots, leader script, P, PI and MPC followers, step-by-step simulation, statistics |
 | `observateur.py` | Observer of `poly_car.m` (observability, Ackermann's formula, estimation error), and the leader's speed observer and Kalman filter built the same way |
 | `app_suivi.py` | Interface: run the script or drive the leader with the keyboard, and watch the follower |
+| `robustesse.py` | Robustness study: the five followers on 200 random situations, results in `../docs/robustesse.csv` |
 | `figures_rapport.py` | Regenerates the figures of the main README in `../docs/figures/` |
 | `test_suivi.py` | Checks the controllers against the lab's code and the results of the README |
 | `requirements.txt` | Python packages |
@@ -93,7 +94,7 @@ v, w = est.mettre_a_jour(0.1, (0.05, 0.0, 0.0))
 .\.venv\Scripts\python test_suivi.py       # or: pytest test_suivi.py
 ```
 
-Twenty-two checks in about 50 s:
+Twenty-four checks in about 50 s:
 
 - the unicycle step against a fine integration, and the angle wrapping;
 - the P and PI against the lab's code;
@@ -112,12 +113,24 @@ Twenty-two checks in about 50 s:
 - with limited acceleration and noise, P and the fixed MPC outside the limits and the realistic MPC inside;
 - the leader's observer: placed poles where asked, Kalman gain stable and slower for a noisier sensor;
 - the observers exact on a straight line and on a rotation through 180°;
-- Kalman in the MPC: as precise as the two-pose difference, with a much smoother command.
+- Kalman in the MPC: as precise as the two-pose difference, with a much smoother command;
+- the robustness draws: 30 s within the stick's limits, values in their ranges, the same seed giving the same
+  situation; and the success rate's Wilson interval.
+
+## Robustness study
+
+```powershell
+.\.venv\Scripts\python robustesse.py         # 200 draws on all cores but one, about 25 min
+.\.venv\Scripts\python robustesse.py 20      # 20 draws, for a quick look
+```
+
+It writes `../docs/robustesse.csv` (one row per draw and follower: drawn values, success, closest and farthest
+distance, spread, time outside the limits). The figures read that file, so they do not run the study again.
 
 ## Figures
 
 ```powershell
-.\.venv\Scripts\python figures_rapport.py                  # all figures (about 10 min)
+.\.venv\Scripts\python figures_rapport.py                  # all figures (about 10 min; the robustness figures read docs/robustesse.csv)
 .\.venv\Scripts\python figures_rapport.py comparaison      # only some of them
 .\.venv\Scripts\python figures_rapport.py capture_appli    # screenshot of the interface (needs a display)
 ```

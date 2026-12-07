@@ -14,6 +14,7 @@ This repository adds a Python version that runs without ROS:
 - an MPC with its problems fixed;
 - a test of the followers on less ideal robots: limited acceleration and noisy sensors;
 - an observer and a Kalman filter for the leader's speed, built like the observer of `poly_car.m`;
+- a robustness study over 200 random situations;
 - the figures below, recomputed;
 - an interface where you drive the leader yourself.
 
@@ -401,7 +402,60 @@ and at $0.44 \pm 0.32j$ for the heading.
   changing the figures of §11. The interface offers all four estimates, and shows the leader's true speed next to
   the estimated one.
 
-## 13. Limits
+## 13. Robustness: 200 random situations
+
+All the results above come from one leader path, the 50 s script. To check that they do not depend on it, each
+follower is run on 200 random situations. Each situation draws:
+
+- **a 30 s leader path:** 1 s at rest, then segments at random until 30 s. Each segment is a straight line
+  (35 %), a curve (35 %), a stop (15 %) or a half-turn on the spot at full stick (15 %). Durations are 1 to 4 s,
+  speeds 0.2 to 0.5 m/s, turn rates 0.3 to 1.2 rad/s;
+- **an acceleration limit**, uniform between 0.15 and 1 m/s² (and 3 times that in rad/s²);
+- **a sensor noise**, uniform between 0 and 4 cm (and the same number ×0.01 rad);
+- **a command delay**, uniform between 0 and 0.3 s.
+
+The five followers play the same 200 situations. The realistic MPC is told each situation's acceleration limit.
+A draw **succeeds** when the distance stays within [0.5 m, 1.5 m] after the first 2 s. The results are in
+`docs/robustesse.csv`, one row per draw and follower.
+
+| Follower | Success | 95 % interval | Closest, worst draw | Farthest, worst draw | Median std | Mean time out |
+|---|---|---|---|---|---|---|
+| P | 12.5 % | 9 to 18 % | 0.02 m | 11.0 m | 0.93 m | 13.1 s |
+| PI | 43 % | 36 to 50 % | 0.00 m | 8.5 m | 0.25 m | 5.7 s |
+| MPC (lab) | 5 % | 3 to 9 % | 0.00 m | 3.8 m | 0.34 m | 4.9 s |
+| MPC (fixed) | 72 % | 65 to 78 % | 0.01 m | 2.5 m | 0.089 m | 0.97 s |
+| MPC (realistic) | **93 %** | **89 to 96 %** | **0.22 m** | 2.8 m | **0.075 m** | **0.14 s** |
+
+The interval is Wilson's, for 200 draws. The ranking of §4 and §11 holds, and the gaps between the followers are
+far larger than the intervals.
+
+![Success rate by drawn quantity](docs/figures/15_robustesse.png)
+
+![Closest and farthest distances](docs/figures/16_robustesse_extremes.png)
+
+**What makes each follower fail** (figure 15, success rate in each quarter of the range of each drawn quantity):
+
+- **P: the delay.** It succeeds in 51 % of the draws with less than 0.08 s of delay, and in none from 0.1 s on.
+  On a stopped leader the P is a delayed integrator: $\dot e = -K_d\,e(t-\tau)$, which oscillates without end as
+  soon as $K_d\,\tau > \pi/2$. With $K_d = 10\ \text{s}^{-1}$ that is $\tau > 0.16$ s. Sampling at 0.1 s adds about
+  half a period, so the limit falls near 0.1 s, as observed. On ideal robots the saturation at 0.7 m/s keeps that
+  oscillation small (0.12 m peak to peak at 0.1 s), which is why §7 found the P inside the limits with up to
+  0.3 s of delay. With an acceleration limit of 1 m/s² the same oscillation reaches 0.56 m, and the P leaves the
+  cable.
+- **PI: the delay and the acceleration limit.** Its lower gains stand the delay better, but it wins none of the
+  draws below 0.36 m/s².
+- **Fixed MPC: the acceleration limit,** as in §11. Its model believes in instant speed changes: it succeeds in
+  30 % of the draws below 0.36 m/s² and in all of them above 0.79 m/s². High noise also hurts it.
+- **Realistic MPC: the delay, which it does not model** (§11). Each of its 14 failures has at least 0.13 s of
+  delay, most of them with a low acceleration limit or strong noise as well.
+- **Lab MPC:** it fails nearly everywhere, whatever the conditions, as §3 predicts.
+
+**Limits of the study.** The ranges are guesses for a Kobuki with a lidar or odometry, not measurements. Robots
+that are better on one axis (a faster smoother, a motion capture) would move every follower to the right of
+figure 15. The leader is random, not a person reacting to the follower. The solve times measured in this study
+are not meaningful: seven simulations shared the processor.
+
+## 14. Limits
 
 - The cable is not modelled: neither its tension nor its drag. The report did not model it either, nor attach it
   in the experiments.
@@ -414,19 +468,21 @@ and at $0.44 \pm 0.32j$ for the heading.
   weights per step and the handling of the heading are assumptions. The analysis of §3 does not depend on them:
   it only needs one held command and a fixed target.
 
-## 14. Repository
+## 15. Repository
 
 ```
 python/
   suivi.py             robots, P, PI and MPC followers, simulation, statistics
   observateur.py       observer of poly_car.m (Ackermann's formula), observer and Kalman filter of the leader
   app_suivi.py         interface: run the script or drive the leader with the keyboard
+  robustesse.py        robustness study: 200 random situations
   figures_rapport.py   figures of this README
-  test_suivi.py        22 checks
+  test_suivi.py        24 checks
 mpc.py                 MPC draft of the project (ROS 1)
 poly_car.m             observer exercise (MATLAB)
 schema_mpc_control     diagram of the MPC loop (Graphviz)
 docs/figures/          figures of this README
+docs/robustesse.csv     results of the robustness study
 ```
 
 ```powershell

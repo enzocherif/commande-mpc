@@ -186,6 +186,33 @@ def test_kalman_dans_le_mpc():
     assert rk["agitation_v"] < 0.7 * r2["agitation_v"]
 
 
+def test_situations_aleatoires():
+    """Robustness draws: 30 s of joystick within the stick's limits, the drawn values in their ranges, and the
+    same seed gives the same situation."""
+    import robustesse as R
+    for g in range(30):
+        t = R.tirage(g)
+        sc = np.array(t["scenario"])
+        assert np.isclose(sc[:, 0].sum(), R.DUREE) and (sc[:, 0] > 0).all()
+        assert (np.abs(sc[:, 1]) <= S.JOY_V + 1e-12).all() and (np.abs(sc[:, 2]) <= S.JOY_W + 1e-12).all()
+        assert R.ACCEL[0] <= t["accel"][0] <= R.ACCEL[1] and np.isclose(t["accel"][1], 3 * t["accel"][0])
+        assert R.BRUIT[0] <= t["bruit"][0] <= R.BRUIT[1] and R.RETARD[0] <= t["retard"] <= R.RETARD[1] + 1e-9
+    assert R.tirage(7) == R.tirage(7) and R.tirage(7) != R.tirage(8)
+
+
+def test_taux_de_reussite():
+    """Success rate and its 95 % Wilson interval (known values: 8 out of 10 gives 0.490 to 0.943)."""
+    import robustesse as R
+    d = {"suiveur": np.array([n for n in R.SUIVEURS for _ in range(10)]),
+         "reussi": np.array([1.0] * 8 + [0.0] * 2 + [1.0] * 40)}
+    for c in ("min", "max", "ecart_type", "hors", "calcul_ms"):
+        d[c] = np.zeros(50)
+    r = R.resume(d)
+    assert np.isclose(r["P"]["reussite"], 0.8)
+    assert np.allclose(r["P"]["ic"], (0.490, 0.943), atol=1e-3)
+    assert r["PI"]["reussite"] == 1.0 and r["PI"]["ic"][1] <= 1.0 + 1e-12
+
+
 def test_changement_de_suiveur():
     """Keyboard mode: a new MPC starts from the speed the follower already has, not from rest."""
     sim = S.Simulation(S.CorrecteurP(), clavier=True, accel=S.ACCEL_LISSEUR)

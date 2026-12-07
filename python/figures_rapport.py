@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import observateur as O
+import robustesse as R
 import suivi as S
 
 DOSSIER = Path(__file__).resolve().parent.parent / "docs" / "figures"
@@ -487,8 +488,64 @@ def observateur_leader():
     _sauver(fig, "14_observateur_leader.png")
 
 
+# ---------------------------------------------------------------- robustness (python robustesse.py first)
+
+def _taux_par_classe(d, nom, cle, bords):
+    """Success rate of follower `nom` in each class of the drawn quantity `cle`."""
+    m = d["suiveur"] == nom
+    x, ok = d[cle][m], d["reussi"][m]
+    centres, taux = [], []
+    for a, b in zip(bords[:-1], bords[1:]):
+        k = (x >= a) & (x < b + 1e-12)
+        centres.append((a + b) / 2)
+        taux.append(100 * ok[k].mean() if k.any() else np.nan)
+    return centres, taux
+
+
+def robustesse():
+    if not R.FICHIER.exists():
+        print("   no", R.FICHIER.name, "- run python robustesse.py first")
+        return
+    d = R.lire()
+    res = R.resume(d)
+    fig, axs = plt.subplots(1, 3, figsize=(14, 4.3), sharey=True)
+    for ax, (cle, bords, titre, echelle) in zip(axs, (
+            ("accel", np.linspace(*R.ACCEL, 5), "acceleration limit (m/s²)", 1),
+            ("retard", np.linspace(*R.RETARD, 5), "command delay (s)", 1),
+            ("bruit", np.linspace(*R.BRUIT, 5), "sensor noise (cm, and ×0.01 rad)", 100))):
+        for nom in R.SUIVEURS:
+            c, t = _taux_par_classe(d, nom, cle, bords)
+            ax.plot(np.array(c) * echelle, t, "o-", color=COUL[nom], label=nom)
+        ax.set_xlabel(titre)
+        ax.set_ylim(-3, 103)
+    axs[0].set_ylabel("draws that stay within [0.5 m, 1.5 m] (%)")
+    axs[0].legend(fontsize=8)
+    n = res["P"]["n"]
+    fig.suptitle(f"Success rate over {n} random 30 s situations, by class of each drawn quantity", y=1.0)
+    _sauver(fig, "15_robustesse.png")
+
+    fig, ax = plt.subplots(figsize=(12, 4.6))
+    rng = np.random.default_rng(0)
+    for i, nom in enumerate(R.SUIVEURS):
+        m = d["suiveur"] == nom
+        for cle, dx in (("min", -0.17), ("max", 0.17)):
+            y = d[cle][m]
+            ax.scatter(i + dx + rng.uniform(-0.08, 0.08, len(y)), np.minimum(y, 3.95), s=7, alpha=0.5,
+                       color=COUL[nom], edgecolors="none")
+        r = res[nom]
+        ax.text(i, 4.1, f"{100 * r['reussite']:.0f} % succeed", ha="center", fontsize=9, color=COUL[nom])
+    _bandes(ax)
+    ax.axhspan(2.0, 4.35, color="#C0392B", alpha=0.08, lw=0)
+    ax.set_xticks(range(len(R.SUIVEURS)))
+    ax.set_xticklabels([f"{nom}\nmin   max" for nom in R.SUIVEURS])
+    ax.set_ylim(0, 4.35)
+    ax.set_ylabel("distance (m); values above 4 m drawn at 4 m")
+    ax.set_title("Closest and farthest distance of each draw (left and right column of each follower)")
+    _sauver(fig, "16_robustesse_extremes.png")
+
+
 TOUTES = (scenario, retard_mpc, comparaison, trajectoires, tableau, ablation, lenteur, poids, observateur,
-          acceleration, bruit, realisme, observateur_leader)
+          acceleration, bruit, realisme, observateur_leader, robustesse)
 
 if __name__ == "__main__":
     demandees = sys.argv[1:]
